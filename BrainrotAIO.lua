@@ -1,13 +1,11 @@
 -- language: Lua, executor: Xeno / Synapse X / KRNL
--- target: Steal a Brainrot (Roblox) | v4
--- features: voo vertical+teto+descida, x-ray, ESP brainrot colorido, GUI horizontal
+-- target: Steal a Brainrot (Roblox) | v5
 
 local Players           = game:GetService("Players")
 local RunService        = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportSvc       = game:GetService("TeleportService")
 local HttpService       = game:GetService("HttpService")
-local UIS               = game:GetService("UserInputService")
 local lp                = Players.LocalPlayer
 local char              = lp.Character or lp.CharacterAdded:Wait()
 local hum               = char:WaitForChild("Humanoid")
@@ -17,58 +15,51 @@ local CFG = {
     StealRemote    = "StealBrainrot",
     BrainrotFolder = "Brainrots",
     GameId         = 0,
-    FlySpeed       = 80,      -- velocidade horizontal no teto
-    RiseSpeed      = 120,     -- velocidade subindo
-    DescendSpeed   = 90,      -- velocidade descendo na base
-    CeilingY       = 400,     -- Y do teto (ajusta se o mapa for diferente)
-    ArrivalDist    = 6,       -- studs para "chegou"
+    FlySpeed       = 45,     -- horizontal no teto (reduzido)
+    RiseSpeed      = 60,     -- subida (reduzido)
+    DescendSpeed   = 50,     -- descida
+    CeilingY       = 350,    -- Y do teto — ajusta pro mapa
+    ArrivalDist    = 5,
     GodLoop        = 0.03,
     ESPColor       = Color3.fromRGB(255, 50, 50),
-    XRayAlpha      = 0.6,     -- transparência do x-ray
+    XRayAlpha      = 0.55,   -- 0 = opaco, 1 = invisível
 }
 
 -- ─── STATE ───────────────────────────────────────────────────────────────────
-local godActive   = false
-local godThread   = nil
-local stealLoop   = false
-local xrayActive  = false
-local espActive   = false
-local flyConn     = nil
-local flyBV       = nil
-local flyBG       = nil
-local espObjects  = {}   -- { highlight, label } por objeto
-local xrayConns   = {}   -- highlights de x-ray
-local myBase      = nil  -- referência à base do player
+local godActive  = false
+local godThread  = nil
+local stealLoop  = false
+local xrayActive = false
+local espActive  = false
+local flyConn    = nil
+local flyBV      = nil
+local flyBG      = nil
+local espObjects = {}
+local xrayList   = {}
+local myBase     = nil
 
--- ─── UTILS ───────────────────────────────────────────────────────────────────
+-- ─── CHAR ────────────────────────────────────────────────────────────────────
 local function refreshChar()
     char = lp.Character or lp.CharacterAdded:Wait()
     hum  = char:WaitForChild("Humanoid")
     hrp  = char:WaitForChild("HumanoidRootPart")
 end
 
-local function getCharPos()
-    return hrp and hrp.Position or Vector3.zero
-end
-
--- ─── DETECÇÃO DA BASE DO PLAYER ──────────────────────────────────────────────
+-- ─── BASE DETECTION ──────────────────────────────────────────────────────────
 local function findMyBase()
     local name = lp.Name:lower()
     for _, v in ipairs(workspace:GetDescendants()) do
         local n = v.Name:lower()
-        if (n:find(name) and (n:find("base") or n:find("spawn"))) or
+        if (n:find(name) and (n:find("base") or n:find("spawn") or n:find("plot"))) or
            (v:FindFirstChild(lp.Name) and (n:find("base") or n:find("plot"))) then
             myBase = v
             return v
         end
     end
-    -- fallback: SpawnLocation mais próximo do char
     local closest, closestDist = nil, math.huge
     for _, v in ipairs(workspace:GetDescendants()) do
-        if v:IsA("SpawnLocation") or (v:IsA("BasePart") and v.Name:lower():find("spawn")) then
-            local ok, d = pcall(function()
-                return (v.Position - hrp.Position).Magnitude
-            end)
+        if v:IsA("SpawnLocation") then
+            local ok, d = pcall(function() return (v.Position - hrp.Position).Magnitude end)
             if ok and d < closestDist then closestDist = d; closest = v end
         end
     end
@@ -89,16 +80,15 @@ end
 
 -- ─── VOO ─────────────────────────────────────────────────────────────────────
 local function clearFly()
-    if flyConn  then flyConn:Disconnect(); flyConn = nil end
-    if flyBV    then pcall(function() flyBV:Destroy() end);  flyBV  = nil end
-    if flyBG    then pcall(function() flyBG:Destroy() end);  flyBG  = nil end
-    pcall(function()
-        if hum then hum.PlatformStand = false end
-    end)
+    if flyConn then flyConn:Disconnect(); flyConn = nil end
+    if flyBV   then pcall(function() flyBV:Destroy() end); flyBV = nil end
+    if flyBG   then pcall(function() flyBG:Destroy() end); flyBG = nil end
+    pcall(function() if hum then hum.PlatformStand = false end end)
 end
 
--- voo em 3 fases: sobe → cruza teto → desce no destino
--- detecta posição/movimento do char durante todo o trajeto
+-- fase 1: sobe até CeilingY
+-- fase 2: cruza horizontal — dist calcula só X/Z, sem Y
+-- fase 3: desce no destino
 local function flyRoute(destPos, onArrival)
     refreshChar()
     clearFly()
@@ -111,21 +101,17 @@ local function flyRoute(destPos, onArrival)
 
     flyBG = Instance.new("BodyGyro")
     flyBG.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
-    flyBG.D         = 100
-    flyBG.P         = 1e4
-    flyBG.CFrame    = hrp.CFrame
-    flyBG.Parent    = hrp
+    flyBG.D = 100; flyBG.P = 1e4
+    flyBG.CFrame = hrp.CFrame
+    flyBG.Parent = hrp
 
-    local phase = "rise"  -- rise → cruise → descend
+    local phase = "rise"
 
     flyConn = RunService.Heartbeat:Connect(function()
         if not hrp or not hrp.Parent then clearFly(); return end
-
-        local pos  = hrp.Position
-        local dist = (Vector3.new(destPos.X, pos.Y, destPos.Z) - Vector3.new(pos.X, pos.Y, pos.Z)).Magnitude
+        local pos = hrp.Position
 
         if phase == "rise" then
-            -- sobe até o teto
             if pos.Y >= CFG.CeilingY then
                 phase = "cruise"
             else
@@ -134,22 +120,26 @@ local function flyRoute(destPos, onArrival)
             end
 
         elseif phase == "cruise" then
-            -- mantém Y no teto, vai horizontal até estar sobre o destino
-            if dist <= CFG.ArrivalDist then
+            -- distância APENAS no plano XZ
+            local dx = destPos.X - pos.X
+            local dz = destPos.Z - pos.Z
+            local horizDist = math.sqrt(dx*dx + dz*dz)
+
+            if horizDist <= CFG.ArrivalDist then
                 phase = "descend"
             else
-                local horiz = (Vector3.new(destPos.X, pos.Y, destPos.Z) - pos)
-                local dir   = horiz.Unit
-                flyBV.Velocity = dir * CFG.FlySpeed + Vector3.new(0, CFG.CeilingY - pos.Y, 0) * 2
-                flyBG.CFrame   = CFrame.new(pos, pos + dir)
+                local dir2D = Vector3.new(dx, 0, dz).Unit
+                -- mantém Y no teto com leve correção
+                local yCorr = (CFG.CeilingY - pos.Y) * 3
+                flyBV.Velocity = dir2D * CFG.FlySpeed + Vector3.new(0, yCorr, 0)
+                flyBG.CFrame   = CFrame.new(pos, pos + dir2D)
             end
 
         elseif phase == "descend" then
-            -- desce direto na base
             local delta = destPos - pos
             if delta.Magnitude <= CFG.ArrivalDist then
                 clearFly()
-                if onArrival then onArrival() end
+                if onArrival then task.spawn(onArrival) end
             else
                 local dir = delta.Unit
                 flyBV.Velocity = dir * CFG.DescendSpeed
@@ -185,21 +175,16 @@ local function startGod()
                 for _, v in ipairs(char:GetDescendants()) do
                     if v:IsA("BodyVelocity") and v ~= flyBV then
                         v.Velocity = Vector3.zero
-                    elseif v:IsA("BodyForce") then
-                        v.Force = Vector3.zero
-                    elseif v:IsA("BodyAngularVelocity") then
-                        v.AngularVelocity = Vector3.zero
-                    elseif v:IsA("VectorForce") then
-                        v.Force = Vector3.zero
-                    elseif v:IsA("LinearVelocity") then
+                    elseif v:IsA("BodyForce")          then v.Force            = Vector3.zero
+                    elseif v:IsA("BodyAngularVelocity") then v.AngularVelocity = Vector3.zero
+                    elseif v:IsA("VectorForce")         then v.Force            = Vector3.zero
+                    elseif v:IsA("LinearVelocity")      then
                         pcall(function() v.VectorVelocity = Vector3.zero end)
                     end
                 end
                 for _, obj in ipairs(workspace:GetDescendants()) do
                     if obj:IsA("BasePart") and not char:IsAncestorOf(obj) then
-                        local ok, d = pcall(function()
-                            return (obj.Position - hrp.Position).Magnitude
-                        end)
+                        local ok, d = pcall(function() return (obj.Position - hrp.Position).Magnitude end)
                         if ok and d < 8 then
                             local nm = obj.Name:lower()
                             if nm:find("bee") or nm:find("bomb") or nm:find("boogie") or nm:find("proj") then
@@ -215,8 +200,7 @@ local function startGod()
 end
 
 local function stopGod()
-    godActive = false
-    godThread = nil
+    godActive = false; godThread = nil
     pcall(function()
         hum:SetStateEnabled(Enum.HumanoidStateType.Dead,        true)
         hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
@@ -245,12 +229,9 @@ local function findBestBrainrot()
     local targets = folder and folder:GetChildren() or workspace:GetChildren()
     local best, bestTier = nil, -1
     for _, obj in ipairs(targets) do
-        if obj:IsA("Model") or obj:IsA("BasePart") then
+        if (obj:IsA("Model") or obj:IsA("BasePart")) then
             local _, data = getRarity(obj.Name)
-            if data.tier > bestTier then
-                bestTier = data.tier
-                best     = obj
-            end
+            if data.tier > bestTier then bestTier = data.tier; best = obj end
         end
     end
     return best
@@ -278,31 +259,33 @@ end
 
 local function doSteal(obj)
     local root = obj:IsA("Model")
-        and (obj.PrimaryPart or obj:FindFirstChildOfClass("Part"))
-        or obj
+        and (obj.PrimaryPart or obj:FindFirstChildOfClass("Part")) or obj
     if not root then return end
-    local targetPos = root.Position + Vector3.new(0, 4, 0)
-    -- voa: sobe → cruza teto → desce no brainrot → fire → sobe → vai pra base
-    flyRoute(targetPos, function()
+    flyRoute(root.Position + Vector3.new(0,4,0), function()
         task.wait(0.05)
         fireSteal(root)
         task.wait(0.1)
-        findMyBase()  -- re-detecta base antes de voltar
-        flyRoute(getBasePos(), function()
-            -- chegou na base
-        end)
+        findMyBase()
+        flyRoute(getBasePos(), function() end)
     end)
 end
 
--- ─── ESP ─────────────────────────────────────────────────────────────────────
-local espFolder = Instance.new("Folder")
-espFolder.Name   = "BrainrotESP"
-espFolder.Parent = workspace
+-- ─── ESP — SelectionBox + BillboardGui + Beam (linha ao player) ──────────────
+local espContainer = Instance.new("Folder")
+espContainer.Name   = "BrainrotESP"
+espContainer.Parent = workspace
+
+-- attachment no HRP para o Beam partir do player
+local playerAtt = Instance.new("Attachment")
+playerAtt.Name   = "ESPOrigin"
+playerAtt.Parent = hrp  -- atualiza após respawn
 
 local function clearESP()
     for _, t in ipairs(espObjects) do
-        pcall(function() t.hl:Destroy() end)
+        pcall(function() t.box:Destroy() end)
         pcall(function() t.bb:Destroy() end)
+        pcall(function() t.beam:Destroy() end)
+        pcall(function() t.att:Destroy() end)
     end
     espObjects = {}
 end
@@ -311,29 +294,34 @@ local function buildESP()
     clearESP()
     local folder  = workspace:FindFirstChild(CFG.BrainrotFolder)
     local targets = folder and folder:GetChildren() or workspace:GetChildren()
-    local best, bestTier = nil, -1
+
     for _, obj in ipairs(targets) do
         if (obj:IsA("Model") or obj:IsA("BasePart")) and obj.Name:find("Brainrot") then
-            local tag, data = getRarity(obj.Name)
-            -- highlight
-            local hl = Instance.new("SelectionBox")
-            hl.Color3           = CFG.ESPColor
-            hl.LineThickness    = 0.05
-            hl.SurfaceColor3    = CFG.ESPColor
-            hl.SurfaceTransparency = 0.7
-            hl.Adornee          = obj
-            hl.Parent           = espFolder
+            local _, data = getRarity(obj.Name)
 
-            -- billboard label
+            local anchorPart = obj:IsA("Model")
+                and (obj.PrimaryPart or obj:FindFirstChildOfClass("Part")) or obj
+            if not anchorPart then continue end
+
+            -- SelectionBox ao redor do objeto
+            local box = Instance.new("SelectionBox")
+            box.Color3              = CFG.ESPColor
+            box.LineThickness       = 0.05
+            box.SurfaceColor3       = CFG.ESPColor
+            box.SurfaceTransparency = 0.75
+            box.Adornee             = obj
+            box.Parent              = espContainer
+
+            -- BillboardGui com nome e rarity
             local bb = Instance.new("BillboardGui")
-            bb.Size         = UDim2.new(0, 120, 0, 40)
-            bb.AlwaysOnTop  = true
-            bb.StudsOffset  = Vector3.new(0, 3, 0)
-            bb.Adornee      = obj:IsA("Model") and (obj.PrimaryPart or obj:FindFirstChildOfClass("Part")) or obj
-            bb.Parent       = espFolder
+            bb.Size        = UDim2.new(0,160,0,44)
+            bb.AlwaysOnTop = true
+            bb.StudsOffset = Vector3.new(0,4,0)
+            bb.Adornee     = anchorPart
+            bb.Parent      = espContainer
 
             local lbl = Instance.new("TextLabel")
-            lbl.Size               = UDim2.new(1,0,1,0)
+            lbl.Size               = UDim2.new(1,0,0.6,0)
             lbl.BackgroundTransparency = 1
             lbl.Text               = ("%s %s"):format(data.icon, obj.Name)
             lbl.TextColor3         = CFG.ESPColor
@@ -342,298 +330,115 @@ local function buildESP()
             lbl.TextStrokeTransparency = 0
             lbl.Parent             = bb
 
-            table.insert(espObjects, { hl=hl, bb=bb, lbl=lbl, obj=obj, tier=data.tier })
-            if data.tier > bestTier then bestTier = data.tier; best = obj end
+            local distLbl = Instance.new("TextLabel")
+            distLbl.Size               = UDim2.new(1,0,0.4,0)
+            distLbl.Position           = UDim2.new(0,0,0.6,0)
+            distLbl.BackgroundTransparency = 1
+            distLbl.Text               = "— studs"
+            distLbl.TextColor3         = Color3.fromRGB(200,200,220)
+            distLbl.Font               = Enum.Font.Gotham
+            distLbl.TextSize           = 10
+            distLbl.TextStrokeTransparency = 0.4
+            distLbl.Parent             = bb
+
+            -- Attachment no brainrot para o Beam
+            local att = Instance.new("Attachment")
+            att.Name   = "ESPAtt"
+            att.Parent = anchorPart
+
+            -- Beam: linha do player → brainrot
+            local beam = Instance.new("Beam")
+            beam.Attachment0      = playerAtt   -- HRP do player
+            beam.Attachment1      = att          -- brainrot
+            beam.Color            = ColorSequence.new(CFG.ESPColor)
+            beam.Width0           = 0.08
+            beam.Width1           = 0.08
+            beam.FaceCamera       = true
+            beam.Transparency     = NumberSequence.new(0.3)
+            beam.LightEmission    = 1
+            beam.TextureLength    = 2
+            beam.Parent           = espContainer
+
+            table.insert(espObjects, {
+                box   = box,
+                bb    = bb,
+                beam  = beam,
+                att   = att,
+                lbl   = lbl,
+                distL = distLbl,
+                part  = anchorPart,
+                tier  = data.tier,
+                obj   = obj,
+            })
         end
     end
-    return best
 end
 
 local function updateESPColors()
     for _, t in ipairs(espObjects) do
         pcall(function()
-            t.hl.Color3        = CFG.ESPColor
-            t.hl.SurfaceColor3 = CFG.ESPColor
-            t.lbl.TextColor3   = CFG.ESPColor
+            t.box.Color3        = CFG.ESPColor
+            t.box.SurfaceColor3 = CFG.ESPColor
+            t.lbl.TextColor3    = CFG.ESPColor
+            t.beam.Color        = ColorSequence.new(CFG.ESPColor)
         end)
     end
 end
 
--- ─── X-RAY ───────────────────────────────────────────────────────────────────
-local xrayHighlights = {}
+-- atualiza distância nos labels a cada frame
+RunService.Heartbeat:Connect(function()
+    if not espActive then return end
+    pcall(function()
+        for _, t in ipairs(espObjects) do
+            pcall(function()
+                local d = (t.part.Position - hrp.Position).Magnitude
+                t.distL.Text = ("%.0f studs"):format(d)
+            end)
+        end
+    end)
+end)
+
+-- ─── X-RAY — só opacifica, sem cor extra ─────────────────────────────────────
+-- guarda transparência original e restaura ao desligar
+local xraySaved = {}  -- { part, origTrans }
 
 local function clearXRay()
-    for _, h in ipairs(xrayHighlights) do
+    for _, s in ipairs(xraySaved) do
+        pcall(function() s.part.Transparency = s.orig end)
+    end
+    xraySaved = {}
+    for _, h in ipairs(xrayList) do
         pcall(function() h:Destroy() end)
     end
-    xrayHighlights = {}
+    xrayList = {}
 end
 
 local function buildXRay()
     clearXRay()
-    -- bases de outros jogadores
+    -- bases de outros jogadores: só diminui transparência
     for _, v in ipairs(workspace:GetDescendants()) do
         local n = v.Name:lower()
-        if (v:IsA("Model") or v:IsA("BasePart")) and
-           (n:find("base") or n:find("plot")) and
+        if v:IsA("BasePart") and
+           (n:find("base") or n:find("plot") or n:find("wall") or n:find("door") or n:find("floor")) and
            not n:find(lp.Name:lower()) then
-            local h = Instance.new("SelectionBox")
-            h.Color3              = Color3.fromRGB(80, 160, 255)
-            h.LineThickness       = 0.04
-            h.SurfaceColor3       = Color3.fromRGB(80, 160, 255)
-            h.SurfaceTransparency = CFG.XRayAlpha
-            h.Adornee             = v
-            h.Parent              = workspace
-            table.insert(xrayHighlights, h)
+            table.insert(xraySaved, { part=v, orig=v.Transparency })
+            pcall(function() v.Transparency = CFG.XRayAlpha end)
         end
     end
-    -- players
+    -- chars de outros players: só opacifica
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= lp and plr.Character then
-            local h = Instance.new("SelectionBox")
-            h.Color3              = Color3.fromRGB(255, 180, 50)
-            h.LineThickness       = 0.04
-            h.SurfaceColor3       = Color3.fromRGB(255, 180, 50)
-            h.SurfaceTransparency = CFG.XRayAlpha
-            h.Adornee             = plr.Character
-            h.Parent              = workspace
-            table.insert(xrayHighlights, h)
-        end
-    end
-end
-
--- ─── DETECÇÃO DE MOVIMENTO DO PLAYER ─────────────────────────────────────────
--- monitora input e posição — se o player mover manualmente, para o voo
-local lastPos    = Vector3.zero
-local moveThread = nil
-
-local function startMoveDetect(statusLbl)
-    if moveThread then return end
-    moveThread = task.spawn(function()
-        while true do
-            task.wait(0.2)
-            pcall(function()
-                if not hrp then return end
-                local cur = hrp.Position
-                local delta = (cur - lastPos).Magnitude
-                -- se moveu mais de 2 studs sem ser pelo flyBV, e flyConn ativo
-                if flyConn and delta > 2 then
-                    -- input manual detectado — mantém voo mas registra
-                    if statusLbl then
-                        statusLbl.Text = ("● voo ativo | pos: %.0f, %.0f, %.0f")
-                            :format(cur.X, cur.Y, cur.Z)
-                    end
+            for _, p in ipairs(plr.Character:GetDescendants()) do
+                if p:IsA("BasePart") then
+                    table.insert(xraySaved, { part=p, orig=p.Transparency })
+                    pcall(function() p.Transparency = CFG.XRayAlpha end)
                 end
-                lastPos = cur
-            end)
-        end
-    end)
-end
-
--- ─── GUI HORIZONTAL ──────────────────────────────────────────────────────────
-local sg = Instance.new("ScreenGui")
-sg.Name           = "BrainrotAIO"
-sg.ResetOnSpawn   = false
-sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-sg.Parent         = (gethui and gethui()) or lp.PlayerGui
-
--- janela principal — retângulo deitado
-local main = Instance.new("Frame")
-main.Size             = UDim2.new(0, 680, 0, 220)
-main.Position         = UDim2.new(0.5, -340, 1, -240)
-main.BackgroundColor3 = Color3.fromRGB(12, 12, 18)
-main.BorderSizePixel  = 0
-main.Active           = true
-main.Draggable        = true
-main.Parent           = sg
-Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
-
--- borda superior colorida
-local accent = Instance.new("Frame")
-accent.Size             = UDim2.new(1, 0, 0, 3)
-accent.BackgroundColor3 = Color3.fromRGB(120, 60, 220)
-accent.BorderSizePixel  = 0
-accent.Parent           = main
-Instance.new("UICorner", accent).CornerRadius = UDim.new(0, 10)
-
--- título
-local titleLbl = Instance.new("TextLabel")
-titleLbl.Size            = UDim2.new(0, 220, 0, 30)
-titleLbl.Position        = UDim2.new(0, 10, 0, 6)
-titleLbl.BackgroundTransparency = 1
-titleLbl.Text            = "👑  BRAINROT AIO  |  MAHI68"
-titleLbl.TextColor3      = Color3.fromRGB(220, 180, 255)
-titleLbl.Font            = Enum.Font.GothamBold
-titleLbl.TextSize        = 13
-titleLbl.TextXAlignment  = Enum.TextXAlignment.Left
-titleLbl.Parent          = main
-
--- status
-local statusLbl = Instance.new("TextLabel")
-statusLbl.Size            = UDim2.new(0, 300, 0, 18)
-statusLbl.Position        = UDim2.new(0, 10, 0, 36)
-statusLbl.BackgroundTransparency = 1
-statusLbl.Text            = "● idle  |  base: detectando..."
-statusLbl.TextColor3      = Color3.fromRGB(100, 220, 130)
-statusLbl.Font            = Enum.Font.Gotham
-statusLbl.TextSize        = 11
-statusLbl.TextXAlignment  = Enum.TextXAlignment.Left
-statusLbl.Parent          = main
-
--- melhor brainrot
-local bestLbl = Instance.new("TextLabel")
-bestLbl.Size            = UDim2.new(0, 300, 0, 18)
-bestLbl.Position        = UDim2.new(0, 10, 0, 54)
-bestLbl.BackgroundTransparency = 1
-bestLbl.Text            = "Melhor no servidor: —"
-bestLbl.TextColor3      = Color3.fromRGB(180, 180, 200)
-bestLbl.Font            = Enum.Font.Gotham
-bestLbl.TextSize        = 11
-bestLbl.TextXAlignment  = Enum.TextXAlignment.Left
-bestLbl.Parent          = main
-
--- posição do char
-local posLbl = Instance.new("TextLabel")
-posLbl.Size            = UDim2.new(0, 300, 0, 18)
-posLbl.Position        = UDim2.new(0, 10, 0, 72)
-posLbl.BackgroundTransparency = 1
-posLbl.Text            = "Pos: 0, 0, 0"
-posLbl.TextColor3      = Color3.fromRGB(140, 140, 160)
-posLbl.Font            = Enum.Font.Gotham
-posLbl.TextSize        = 10
-posLbl.TextXAlignment  = Enum.TextXAlignment.Left
-posLbl.Parent          = main
-
--- helper: cria botão
-local function mkBtn(txt, x, y, w, h, color)
-    local btn = Instance.new("TextButton")
-    btn.Size             = UDim2.new(0, w or 140, 0, h or 32)
-    btn.Position         = UDim2.new(0, x, 0, y)
-    btn.BackgroundColor3 = color or Color3.fromRGB(45, 25, 80)
-    btn.BorderSizePixel  = 0
-    btn.Text             = txt
-    btn.TextColor3       = Color3.fromRGB(240, 240, 255)
-    btn.Font             = Enum.Font.GothamSemibold
-    btn.TextSize         = 12
-    btn.Parent           = main
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
-    return btn
-end
-
--- coluna 1: steal + voo
-local btnSteal  = mkBtn("🎯 Auto Steal",          10,  100, 148, 32)
-local btnBase   = mkBtn("🏠 Voar → Base",          10,  138, 148, 32)
-local btnCenter = mkBtn("📍 Voar → Centro",         10,  176, 148, 28, Color3.fromRGB(35,35,65))
-
--- coluna 2: combat
-local btnGod    = mkBtn("🛡️ Anti-All  OFF",        168, 100, 148, 32, Color3.fromRGB(80,20,20))
-local btnESP    = mkBtn("🔮 ESP  OFF",              168, 138, 148, 32, Color3.fromRGB(40,20,70))
-local btnXRay   = mkBtn("👁️ X-Ray  OFF",            168, 176, 148, 28, Color3.fromRGB(30,40,70))
-
--- coluna 3: ESP cor
-local espColorLbl = Instance.new("TextLabel")
-espColorLbl.Size            = UDim2.new(0, 148, 0, 18)
-espColorLbl.Position        = UDim2.new(0, 326, 0, 100)
-espColorLbl.BackgroundTransparency = 1
-espColorLbl.Text            = "🎨 Cor do ESP"
-espColorLbl.TextColor3      = Color3.fromRGB(180,180,200)
-espColorLbl.Font            = Enum.Font.GothamSemibold
-espColorLbl.TextSize        = 11
-espColorLbl.TextXAlignment  = Enum.TextXAlignment.Left
-espColorLbl.Parent          = main
-
-local colorPresets = {
-    { name="🔴 Vermelho", c=Color3.fromRGB(255,50,50)   },
-    { name="🟢 Verde",    c=Color3.fromRGB(50,255,100)  },
-    { name="🔵 Azul",     c=Color3.fromRGB(50,150,255)  },
-    { name="🟡 Amarelo",  c=Color3.fromRGB(255,220,50)  },
-    { name="🟣 Roxo",     c=Color3.fromRGB(180,50,255)  },
-    { name="⚪ Branco",   c=Color3.fromRGB(240,240,240) },
-}
-
-local colorBtns = {}
-local colX = 326
-local colY = 120
-for i, preset in ipairs(colorPresets) do
-    local cb = Instance.new("TextButton")
-    cb.Size             = UDim2.new(0, 70, 0, 22)
-    cb.Position         = UDim2.new(0, colX + ((i-1)%2)*74, 0, colY + math.floor((i-1)/2)*26)
-    cb.BackgroundColor3 = preset.c
-    cb.BorderSizePixel  = 0
-    cb.Text             = preset.name
-    cb.TextColor3       = Color3.fromRGB(255,255,255)
-    cb.Font             = Enum.Font.Gotham
-    cb.TextSize         = 10
-    cb.Parent           = main
-    Instance.new("UICorner", cb).CornerRadius = UDim.new(0, 5)
-    cb.MouseButton1Click:Connect(function()
-        CFG.ESPColor = preset.c
-        updateESPColors()
-        if espActive then buildESP() end
-    end)
-    table.insert(colorBtns, cb)
-end
-
--- coluna 4: scan servers
-local btnScan = mkBtn("🌐 Scan Servers", 490, 100, 148, 32, Color3.fromRGB(30,50,80))
-
-local scroll = Instance.new("ScrollingFrame")
-scroll.Size               = UDim2.new(0, 170, 0, 92)
-scroll.Position           = UDim2.new(0, 490, 0, 138)
-scroll.BackgroundColor3   = Color3.fromRGB(8,8,14)
-scroll.BorderSizePixel    = 0
-scroll.ScrollBarThickness  = 3
-scroll.CanvasSize          = UDim2.new(0,0,0,0)
-scroll.Parent              = main
-Instance.new("UICorner", scroll).CornerRadius = UDim.new(0,5)
-local ll = Instance.new("UIListLayout")
-ll.SortOrder = Enum.SortOrder.LayoutOrder
-ll.Parent    = scroll
-
--- ─── LÓGICA DOS BOTÕES ───────────────────────────────────────────────────────
-
--- auto steal
-btnSteal.MouseButton1Click:Connect(function()
-    stealLoop = not stealLoop
-    if stealLoop then
-        btnSteal.Text             = "⏹ Parar Steal"
-        btnSteal.BackgroundColor3 = Color3.fromRGB(20,80,30)
-        statusLbl.Text            = "● procurando brainrots..."
-        task.spawn(function()
-            while stealLoop do
-                local best = findBestBrainrot()
-                if best then
-                    local _, data = getRarity(best.Name)
-                    bestLbl.Text   = ("Melhor: %s %s"):format(data.icon, best.Name)
-                    statusLbl.Text = ("● voando → %s"):format(best.Name)
-                    doSteal(best)
-                    repeat task.wait(0.2) until not flyConn or not stealLoop
-                else
-                    statusLbl.Text = "● sem brainrots visíveis"
-                end
-                task.wait(0.5)
             end
-            statusLbl.Text            = "● idle"
-            btnSteal.Text             = "🎯 Auto Steal"
-            btnSteal.BackgroundColor3 = Color3.fromRGB(45,25,80)
-        end)
-    else
-        stealLoop = false
-        clearFly()
-        statusLbl.Text = "● parado"
+        end
     end
-end)
+end
 
--- voar base
-btnBase.MouseButton1Click:Connect(function()
-    findMyBase()
-    statusLbl.Text = "● voando → base..."
-    flyRoute(getBasePos(), function()
-        statusLbl.Text = "● na base ✓"
-    end)
-end)
-
--- voar centro
+-- ─── MAP CENTER ──────────────────────────────────────────────────────────────
 local function getMapCenterPos()
     local sum, count = Vector3.zero, 0
     for _, v in ipairs(workspace:GetDescendants()) do
@@ -641,74 +446,240 @@ local function getMapCenterPos()
             sum = sum + v.Position; count = count + 1
         end
     end
-    if count > 0 then
-        local avg = sum/count
-        return Vector3.new(avg.X, avg.Y+8, avg.Z)
-    end
+    if count > 0 then local a = sum/count; return Vector3.new(a.X,a.Y+8,a.Z) end
     return Vector3.new(0,10,0)
 end
 
-btnCenter.MouseButton1Click:Connect(function()
-    statusLbl.Text = "● voando → centro..."
-    flyRoute(getMapCenterPos(), function()
-        statusLbl.Text = "● no centro ✓"
+-- ─── GUI ─────────────────────────────────────────────────────────────────────
+local sg = Instance.new("ScreenGui")
+sg.Name = "BrainrotAIO"; sg.ResetOnSpawn = false
+sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+sg.Parent = (gethui and gethui()) or lp.PlayerGui
+
+-- janela: retângulo deitado dividido em seções
+local W, H = 720, 230
+local main = Instance.new("Frame")
+main.Size             = UDim2.new(0, W, 0, H)
+main.Position         = UDim2.new(0.5,-W/2, 1,-H-10)
+main.BackgroundColor3 = Color3.fromRGB(11,11,17)
+main.BorderSizePixel  = 0
+main.Active = true; main.Draggable = true
+main.Parent = sg
+Instance.new("UICorner", main).CornerRadius = UDim.new(0,10)
+
+-- linha de accent no topo
+local acc = Instance.new("Frame")
+acc.Size = UDim2.new(1,0,0,2); acc.BackgroundColor3 = Color3.fromRGB(110,50,220)
+acc.BorderSizePixel = 0; acc.Parent = main
+
+-- separadores verticais de seção
+local function mkDivider(x)
+    local d = Instance.new("Frame")
+    d.Size = UDim2.new(0,1,0,H-20); d.Position = UDim2.new(0,x,0,10)
+    d.BackgroundColor3 = Color3.fromRGB(40,40,60); d.BorderSizePixel = 0
+    d.Parent = main
+end
+mkDivider(170); mkDivider(330); mkDivider(530)
+
+-- cabeçalhos de seção
+local function mkHeader(txt, x, color)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.new(0,155,0,18); l.Position = UDim2.new(0,x+8,0,8)
+    l.BackgroundTransparency = 1; l.Text = txt
+    l.TextColor3 = color or Color3.fromRGB(160,120,255)
+    l.Font = Enum.Font.GothamBold; l.TextSize = 11
+    l.TextXAlignment = Enum.TextXAlignment.Left; l.Parent = main
+    return l
+end
+mkHeader("⚡ STEAL",    0,  Color3.fromRGB(180,100,255))
+mkHeader("🛡 COMBAT",  170, Color3.fromRGB(100,220,140))
+mkHeader("🔮 ESP",     330, Color3.fromRGB(255,120,80))
+mkHeader("🌐 SERVERS", 530, Color3.fromRGB(80,180,255))
+
+-- status e info (topo, full width)
+local statusLbl = Instance.new("TextLabel")
+statusLbl.Size = UDim2.new(0,350,0,16); statusLbl.Position = UDim2.new(0,8,0,H-24)
+statusLbl.BackgroundTransparency=1; statusLbl.Text="● idle"
+statusLbl.TextColor3=Color3.fromRGB(100,220,130); statusLbl.Font=Enum.Font.Gotham
+statusLbl.TextSize=11; statusLbl.TextXAlignment=Enum.TextXAlignment.Left
+statusLbl.Parent=main
+
+local posLbl = Instance.new("TextLabel")
+posLbl.Size=UDim2.new(0,250,0,16); posLbl.Position=UDim2.new(0,370,0,H-24)
+posLbl.BackgroundTransparency=1; posLbl.Text="Pos: 0,0,0"
+posLbl.TextColor3=Color3.fromRGB(120,120,150); posLbl.Font=Enum.Font.Gotham
+posLbl.TextSize=10; posLbl.TextXAlignment=Enum.TextXAlignment.Left
+posLbl.Parent=main
+
+local bestLbl = Instance.new("TextLabel")
+bestLbl.Size=UDim2.new(0,350,0,16); bestLbl.Position=UDim2.new(0,8,0,H-42)
+bestLbl.BackgroundTransparency=1; bestLbl.Text="Melhor brainrot: —"
+bestLbl.TextColor3=Color3.fromRGB(180,180,200); bestLbl.Font=Enum.Font.Gotham
+bestLbl.TextSize=11; bestLbl.TextXAlignment=Enum.TextXAlignment.Left
+bestLbl.Parent=main
+
+-- helper botão
+local function mkBtn(txt, x, y, w, h, color)
+    local btn = Instance.new("TextButton")
+    btn.Size=UDim2.new(0,w or 148,0,h or 30)
+    btn.Position=UDim2.new(0,x,0,y)
+    btn.BackgroundColor3=color or Color3.fromRGB(40,22,75)
+    btn.BorderSizePixel=0; btn.Text=txt
+    btn.TextColor3=Color3.fromRGB(235,235,255)
+    btn.Font=Enum.Font.GothamSemibold; btn.TextSize=12
+    btn.Parent=main
+    Instance.new("UICorner",btn).CornerRadius=UDim.new(0,6)
+    return btn
+end
+
+-- SEÇÃO 1: STEAL (x=0..170)
+local btnSteal  = mkBtn("🎯 Auto Steal",    8, 32, 150, 30)
+local btnBase   = mkBtn("🏠 Ir → Base",     8, 68, 150, 30)
+local btnCenter = mkBtn("📍 Ir → Centro",   8,104, 150, 26, Color3.fromRGB(32,32,60))
+
+-- SEÇÃO 2: COMBAT (x=170..330)
+local btnGod    = mkBtn("🛡️ Anti-All  OFF", 178, 32, 142, 30, Color3.fromRGB(80,18,18))
+local btnXRay   = mkBtn("👁️ X-Ray  OFF",   178, 68, 142, 30, Color3.fromRGB(28,38,70))
+
+-- SEÇÃO 3: ESP (x=330..530)
+local btnESP    = mkBtn("🔮 ESP  OFF",      338, 32, 182, 30, Color3.fromRGB(38,18,68))
+
+-- presets de cor numa grade 3×2
+local colorPresets = {
+    { n="🔴",  c=Color3.fromRGB(255,50,50)   },
+    { n="🟢",  c=Color3.fromRGB(50,230,100)  },
+    { n="🔵",  c=Color3.fromRGB(60,140,255)  },
+    { n="🟡",  c=Color3.fromRGB(255,220,50)  },
+    { n="🟣",  c=Color3.fromRGB(180,50,255)  },
+    { n="⚪",  c=Color3.fromRGB(240,240,240) },
+}
+for i, p in ipairs(colorPresets) do
+    local col = (i-1) % 3
+    local row = math.floor((i-1)/3)
+    local cb  = Instance.new("TextButton")
+    cb.Size             = UDim2.new(0,56,0,26)
+    cb.Position         = UDim2.new(0, 338 + col*62, 0, 68 + row*30)
+    cb.BackgroundColor3 = p.c
+    cb.BorderSizePixel  = 0
+    cb.Text             = p.n
+    cb.TextColor3       = Color3.fromRGB(255,255,255)
+    cb.Font             = Enum.Font.GothamBold
+    cb.TextSize         = 14
+    cb.Parent           = main
+    Instance.new("UICorner",cb).CornerRadius = UDim.new(0,6)
+    cb.MouseButton1Click:Connect(function()
+        CFG.ESPColor = p.c
+        updateESPColors()
+        if espActive then buildESP() end
     end)
+end
+
+-- label "cor atual" embaixo dos presets
+local espColorCurr = Instance.new("TextLabel")
+espColorCurr.Size=UDim2.new(0,182,0,16); espColorCurr.Position=UDim2.new(0,338,0,132)
+espColorCurr.BackgroundTransparency=1; espColorCurr.Text="cor atual: Vermelho"
+espColorCurr.TextColor3=Color3.fromRGB(160,160,180); espColorCurr.Font=Enum.Font.Gotham
+espColorCurr.TextSize=10; espColorCurr.TextXAlignment=Enum.TextXAlignment.Left
+espColorCurr.Parent=main
+
+-- SEÇÃO 4: SERVERS (x=530..720)
+local btnScan = mkBtn("🔍 Scan",  538, 32, 172, 30, Color3.fromRGB(22,44,78))
+local scroll  = Instance.new("ScrollingFrame")
+scroll.Size=UDim2.new(0,172,0,100); scroll.Position=UDim2.new(0,538,0,68)
+scroll.BackgroundColor3=Color3.fromRGB(8,8,14); scroll.BorderSizePixel=0
+scroll.ScrollBarThickness=3; scroll.CanvasSize=UDim2.new(0,0,0,0); scroll.Parent=main
+Instance.new("UICorner",scroll).CornerRadius=UDim.new(0,5)
+local ll=Instance.new("UIListLayout"); ll.SortOrder=Enum.SortOrder.LayoutOrder; ll.Parent=scroll
+
+-- ─── EVENTOS ─────────────────────────────────────────────────────────────────
+
+-- auto steal
+btnSteal.MouseButton1Click:Connect(function()
+    stealLoop = not stealLoop
+    if stealLoop then
+        btnSteal.Text             = "⏹ Parar"
+        btnSteal.BackgroundColor3 = Color3.fromRGB(18,78,28)
+        statusLbl.Text            = "● procurando..."
+        task.spawn(function()
+            while stealLoop do
+                local best = findBestBrainrot()
+                if best then
+                    local _, data = getRarity(best.Name)
+                    bestLbl.Text   = ("Melhor: %s %s"):format(data.icon, best.Name)
+                    statusLbl.Text = ("● → %s"):format(best.Name)
+                    doSteal(best)
+                    repeat task.wait(0.2) until not flyConn or not stealLoop
+                else
+                    statusLbl.Text = "● sem brainrots"
+                end
+                task.wait(0.5)
+            end
+            statusLbl.Text            = "● idle"
+            btnSteal.Text             = "🎯 Auto Steal"
+            btnSteal.BackgroundColor3 = Color3.fromRGB(40,22,75)
+        end)
+    else
+        stealLoop = false; clearFly()
+        statusLbl.Text = "● parado"
+        btnSteal.Text  = "🎯 Auto Steal"
+        btnSteal.BackgroundColor3 = Color3.fromRGB(40,22,75)
+    end
 end)
 
--- anti-all
+btnBase.MouseButton1Click:Connect(function()
+    findMyBase()
+    statusLbl.Text = "● → base..."
+    flyRoute(getBasePos(), function() statusLbl.Text = "● na base ✓" end)
+end)
+
+btnCenter.MouseButton1Click:Connect(function()
+    statusLbl.Text = "● → centro..."
+    flyRoute(getMapCenterPos(), function() statusLbl.Text = "● no centro ✓" end)
+end)
+
 btnGod.MouseButton1Click:Connect(function()
     godActive = not godActive
     if godActive then
         startGod()
-        btnGod.Text             = "🛡️ Anti-All  ON"
-        btnGod.BackgroundColor3 = Color3.fromRGB(20,100,40)
-        statusLbl.Text          = "● anti-all ativo"
+        btnGod.Text="🛡️ Anti-All  ON"; btnGod.BackgroundColor3=Color3.fromRGB(18,95,38)
+        statusLbl.Text="● anti-all ativo"
     else
         stopGod()
-        btnGod.Text             = "🛡️ Anti-All  OFF"
-        btnGod.BackgroundColor3 = Color3.fromRGB(80,20,20)
-        statusLbl.Text          = "● anti-all off"
+        btnGod.Text="🛡️ Anti-All  OFF"; btnGod.BackgroundColor3=Color3.fromRGB(80,18,18)
+        statusLbl.Text="● anti-all off"
     end
 end)
 
--- esp
 btnESP.MouseButton1Click:Connect(function()
     espActive = not espActive
     if espActive then
         buildESP()
-        btnESP.Text             = "🔮 ESP  ON"
-        btnESP.BackgroundColor3 = Color3.fromRGB(80,20,120)
-        statusLbl.Text          = "● ESP ativo"
+        btnESP.Text="🔮 ESP  ON"; btnESP.BackgroundColor3=Color3.fromRGB(90,20,140)
+        statusLbl.Text="● ESP ativo"
     else
         clearESP()
-        btnESP.Text             = "🔮 ESP  OFF"
-        btnESP.BackgroundColor3 = Color3.fromRGB(40,20,70)
-        statusLbl.Text          = "● ESP off"
+        btnESP.Text="🔮 ESP  OFF"; btnESP.BackgroundColor3=Color3.fromRGB(38,18,68)
+        statusLbl.Text="● ESP off"
     end
 end)
 
--- x-ray
 btnXRay.MouseButton1Click:Connect(function()
     xrayActive = not xrayActive
     if xrayActive then
         buildXRay()
-        btnXRay.Text             = "👁️ X-Ray  ON"
-        btnXRay.BackgroundColor3 = Color3.fromRGB(20,70,120)
-        statusLbl.Text           = "● x-ray ativo"
+        btnXRay.Text="👁️ X-Ray  ON"; btnXRay.BackgroundColor3=Color3.fromRGB(18,65,110)
+        statusLbl.Text="● x-ray ativo"
     else
         clearXRay()
-        btnXRay.Text             = "👁️ X-Ray  OFF"
-        btnXRay.BackgroundColor3 = Color3.fromRGB(30,40,70)
-        statusLbl.Text           = "● x-ray off"
+        btnXRay.Text="👁️ X-Ray  OFF"; btnXRay.BackgroundColor3=Color3.fromRGB(28,38,70)
+        statusLbl.Text="● x-ray off"
     end
 end)
 
--- scan
 local scanRunning = false
 btnScan.MouseButton1Click:Connect(function()
     if scanRunning then return end
     scanRunning = true
-    statusLbl.Text = "● escaneando..."
     for _, v in ipairs(scroll:GetChildren()) do
         if v:IsA("TextLabel") or v:IsA("TextButton") then v:Destroy() end
     end
@@ -729,54 +700,46 @@ btnScan.MouseButton1Click:Connect(function()
         local yOff = 0
         if #servers == 0 then
             local row = Instance.new("TextLabel")
-            row.Size               = UDim2.new(1,0,0,22)
-            row.BackgroundTransparency = 1
-            row.Text               = "  defina CFG.GameId"
-            row.TextColor3         = Color3.fromRGB(140,140,140)
-            row.Font               = Enum.Font.Gotham
-            row.TextSize           = 10
-            row.TextXAlignment     = Enum.TextXAlignment.Left
-            row.Parent             = scroll
+            row.Size=UDim2.new(1,0,0,22); row.BackgroundTransparency=1
+            row.Text="  defina CFG.GameId"; row.TextColor3=Color3.fromRGB(130,130,130)
+            row.Font=Enum.Font.Gotham; row.TextSize=10
+            row.TextXAlignment=Enum.TextXAlignment.Left; row.Parent=scroll
         else
             for i, srv in ipairs(servers) do
                 local row = Instance.new("TextButton")
-                row.Size             = UDim2.new(1,-4,0,24)
-                row.BackgroundColor3 = Color3.fromRGB(20,12,40)
-                row.BorderSizePixel  = 0
-                row.Text             = ("  🌐 Srv%d | 👥%d"):format(i, #srv.players)
-                row.TextColor3       = Color3.fromRGB(200,200,220)
-                row.Font             = Enum.Font.Gotham
-                row.TextSize         = 10
-                row.TextXAlignment   = Enum.TextXAlignment.Left
-                row.LayoutOrder      = i
-                row.Parent           = scroll
-                Instance.new("UICorner", row).CornerRadius = UDim.new(0,4)
+                row.Size=UDim2.new(1,-4,0,24)
+                row.BackgroundColor3=Color3.fromRGB(18,10,38)
+                row.BorderSizePixel=0
+                row.Text=("  Srv%d | 👥%d"):format(i,#srv.players)
+                row.TextColor3=Color3.fromRGB(200,200,220)
+                row.Font=Enum.Font.Gotham; row.TextSize=10
+                row.TextXAlignment=Enum.TextXAlignment.Left
+                row.LayoutOrder=i; row.Parent=scroll
+                Instance.new("UICorner",row).CornerRadius=UDim.new(0,4)
                 row.MouseButton1Click:Connect(function()
-                    TeleportSvc:TeleportToPlaceInstance(CFG.GameId, srv.id, lp)
+                    if CFG.GameId ~= 0 then
+                        TeleportSvc:TeleportToPlaceInstance(CFG.GameId, srv.id, lp)
+                    end
                 end)
                 yOff = yOff + 26
             end
         end
-        scroll.CanvasSize = UDim2.new(0,0,0,yOff)
-        statusLbl.Text    = ("● %d servers"):format(#servers)
-        scanRunning       = false
+        scroll.CanvasSize=UDim2.new(0,0,0,yOff)
+        statusLbl.Text=("● %d servers"):format(#servers)
+        scanRunning = false
     end)
 end)
 
--- ─── LOOPS CONTÍNUOS ─────────────────────────────────────────────────────────
-
--- atualiza posição do char na GUI + melhor brainrot no ESP
+-- ─── LOOPS ───────────────────────────────────────────────────────────────────
 RunService.Heartbeat:Connect(function()
     pcall(function()
         if hrp then
             local p = hrp.Position
-            posLbl.Text = ("Pos: %.0f, %.0f, %.0f"):format(p.X, p.Y, p.Z)
-            lastPos = p
+            posLbl.Text = ("Pos: %.0f, %.0f, %.0f"):format(p.X,p.Y,p.Z)
         end
     end)
 end)
 
--- atualiza ESP a cada 2s se ativo
 task.spawn(function()
     while true do
         task.wait(2)
@@ -790,26 +753,34 @@ task.spawn(function()
     end
 end)
 
--- detecta base do player ao iniciar e após respawn
-findMyBase()
+-- ─── INIT ────────────────────────────────────────────────────────────────────
+acSpoof()
 task.spawn(function()
     task.wait(2)
     local b = findMyBase()
-    if b then
-        statusLbl.Text = ("● idle  |  base: %s"):format(b.Name)
-    end
+    statusLbl.Text = b
+        and ("● idle | base: %s"):format(b.Name)
+        or  "● idle | base: não encontrada"
 end)
-
-acSpoof()
 
 lp.CharacterAdded:Connect(function(c)
     char = c
     hum  = c:WaitForChild("Humanoid")
     hrp  = c:WaitForChild("HumanoidRootPart")
+    -- reconecta playerAtt ao novo HRP
+    pcall(function()
+        playerAtt:Destroy()
+        playerAtt = Instance.new("Attachment")
+        playerAtt.Name = "ESPOrigin"
+        playerAtt.Parent = hrp
+        for _, t in ipairs(espObjects) do
+            pcall(function() t.beam.Attachment0 = playerAtt end)
+        end
+    end)
     task.wait(1)
     acSpoof()
     findMyBase()
     if godActive then startGod() end
 end)
 
-print("[MAHI68] Brainrot AIO v4 — voo 3 fases, ESP, X-Ray, GUI horizontal.")
+print("[MAHI68] Brainrot AIO v5 carregado.")
