@@ -415,23 +415,34 @@ end
 
 local function buildXRay()
     clearXRay()
-    -- bases de outros jogadores: só diminui transparência
-    for _, v in ipairs(workspace:GetDescendants()) do
-        local n = v.Name:lower()
-        if v:IsA("BasePart") and
-           (n:find("base") or n:find("plot") or n:find("wall") or n:find("door") or n:find("floor")) and
-           not n:find(lp.Name:lower()) then
-            table.insert(xraySaved, { part=v, orig=v.Transparency })
-            pcall(function() v.Transparency = CFG.XRayAlpha end)
-        end
-    end
-    -- chars de outros players: só opacifica
+
+    -- bases: procura modelos/partes que pertencem a outros jogadores
+    -- estratégia: varre Players, pega o model de base associado ao nome deles no workspace
     for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= lp and plr.Character then
-            for _, p in ipairs(plr.Character:GetDescendants()) do
-                if p:IsA("BasePart") then
-                    table.insert(xraySaved, { part=p, orig=p.Transparency })
-                    pcall(function() p.Transparency = CFG.XRayAlpha end)
+        if plr ~= lp then
+            -- base do player: modelo com nome do player ou que contém o nome
+            local plrName = plr.Name:lower()
+            for _, v in ipairs(workspace:GetChildren()) do
+                local n = v.Name:lower()
+                if n:find(plrName) or (v:FindFirstChild(plr.Name) and (n:find("base") or n:find("plot"))) then
+                    -- aplica transparência em todos BaseParts deste modelo
+                    local parts = v:IsA("BasePart") and {v} or v:GetDescendants()
+                    for _, p in ipairs(parts) do
+                        if (p:IsA("BasePart") or p == v) and p:IsA("BasePart") then
+                            table.insert(xraySaved, { part=p, orig=p.Transparency })
+                            pcall(function() p.Transparency = CFG.XRayAlpha end)
+                        end
+                    end
+                end
+            end
+
+            -- char do player
+            if plr.Character then
+                for _, p in ipairs(plr.Character:GetDescendants()) do
+                    if p:IsA("BasePart") then
+                        table.insert(xraySaved, { part=p, orig=p.Transparency })
+                        pcall(function() p.Transparency = CFG.XRayAlpha end)
+                    end
                 end
             end
         end
@@ -784,3 +795,4 @@ lp.CharacterAdded:Connect(function(c)
 end)
 
 print("[MAHI68] Brainrot AIO v5 carregado.")
+
