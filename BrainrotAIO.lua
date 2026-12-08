@@ -15,16 +15,18 @@ local CFG = {
     StealRemote    = "StealBrainrot",
     BrainrotFolder = "Brainrots",
     GameId         = 0,
-    FlySpeed       = 28,     -- horizontal no teto
-    RiseSpeed      = 35,     -- subida
-    DescendSpeed   = 32,     -- descida
-    ExitSpeed      = 22,     -- saindo da base rastejando
-    CeilingY       = 350,    -- Y do teto
+    FlySpeed       = 28,
+    RiseSpeed      = 32,
+    DescendSpeed   = 28,
+    ExitSpeed      = 20,
+    -- altura de cruzeiro = 4 "jogadores" acima do chão
+    -- char Roblox padrão ~5 studs, 4 chars = ~20 studs acima do chão base (~2)
+    CruiseY        = 22,
     ArrivalDist    = 4,
-    ExitDist       = 18,     -- studs pra fora da base antes de subir
+    ExitDist       = 16,
     GodLoop        = 0.03,
     ESPColor       = Color3.fromRGB(255, 50, 50),
-    XRayAlpha      = 0.55,   -- 0 = opaco, 1 = invisível
+    XRayAlpha      = 0.55,
 }
 
 -- ─── STATE ───────────────────────────────────────────────────────────────────
@@ -37,7 +39,6 @@ local flyConn    = nil
 local flyBV      = nil
 local flyBG      = nil
 local espObjects = {}
-local xrayList   = {}
 local myBase     = nil
 
 -- ─── CHAR ────────────────────────────────────────────────────────────────────
@@ -168,7 +169,7 @@ local function flyRoute(destPos, onArrival)
             end
 
         elseif phase == "rise" then
-            if pos.Y >= CFG.CeilingY then
+            if pos.Y >= CFG.CruiseY then
                 phase = "cruise"
             else
                 flyBV.Velocity = Vector3.new(0, CFG.RiseSpeed, 0)
@@ -183,7 +184,7 @@ local function flyRoute(destPos, onArrival)
                 phase = "descend"
             else
                 local dir2D = Vector3.new(dx, 0, dz).Unit
-                local yCorr = (CFG.CeilingY - pos.Y) * 3
+                local yCorr = (CFG.CruiseY - pos.Y) * 3
                 flyBV.Velocity = dir2D * CFG.FlySpeed + Vector3.new(0, yCorr, 0)
                 flyBG.CFrame   = CFrame.new(pos, pos + dir2D)
             end
@@ -278,15 +279,22 @@ local function getRarity(name)
 end
 
 local function findBestBrainrot()
-    local folder  = workspace:FindFirstChild(CFG.BrainrotFolder)
-    local targets = folder and folder:GetChildren() or workspace:GetChildren()
     local best, bestTier = nil, -1
-    for _, obj in ipairs(targets) do
-        if (obj:IsA("Model") or obj:IsA("BasePart")) then
-            local _, data = getRarity(obj.Name)
-            if data.tier > bestTier then bestTier = data.tier; best = obj end
+    local function recurse(parent)
+        for _, obj in ipairs(parent:GetChildren()) do
+            if obj:IsA("Model") or obj:IsA("BasePart") then
+                local nm = obj.Name:lower()
+                if nm:find("brainrot") or nm:find("fusivel") or
+                   nm:find("mythic")   or nm:find("legendary") or
+                   nm:find("epic")     or nm:find("rare") then
+                    local _, data = getRarity(obj.Name)
+                    if data.tier > bestTier then bestTier=data.tier; best=obj end
+                end
+                recurse(obj)
+            end
         end
     end
+    recurse(workspace)
     return best
 end
 
@@ -345,11 +353,24 @@ end
 
 local function buildESP()
     clearESP()
-    local folder  = workspace:FindFirstChild(CFG.BrainrotFolder)
-    local targets = folder and folder:GetChildren() or workspace:GetChildren()
+    -- varre TUDO no workspace — o folder pode ter nome diferente por update
+    local function allObjects()
+        local t = {}
+        local function recurse(parent)
+            for _, v in ipairs(parent:GetChildren()) do
+                table.insert(t, v)
+                if v:IsA("Model") then recurse(v) end
+            end
+        end
+        recurse(workspace)
+        return t
+    end
 
-    for _, obj in ipairs(targets) do
-        if (obj:IsA("Model") or obj:IsA("BasePart")) and obj.Name:find("Brainrot") then
+    for _, obj in ipairs(allObjects()) do
+        if (obj:IsA("Model") or obj:IsA("BasePart")) and
+           (obj.Name:lower():find("brainrot") or obj.Name:lower():find("fusivel") or
+            obj.Name:lower():find("mythic")   or obj.Name:lower():find("legendary") or
+            obj.Name:lower():find("epic")     or obj.Name:lower():find("rare")) then
             local _, data = getRarity(obj.Name)
 
             local anchorPart = obj:IsA("Model")
@@ -453,53 +474,63 @@ end)
 
 -- ─── X-RAY — só opacifica, sem cor extra ─────────────────────────────────────
 -- guarda transparência original e restaura ao desligar
-local xraySaved = {}  -- { part, origTrans }
+-- X-Ray usa Highlight (100% client-side, não replica, não causa kick)
+-- FillTransparency=1 deixa só o outline visível = efeito "ver através"
+local xrayHighlights = {}
 
 local function clearXRay()
-    for _, s in ipairs(xraySaved) do
-        pcall(function() s.part.Transparency = s.orig end)
-    end
-    xraySaved = {}
-    for _, h in ipairs(xrayList) do
+    for _, h in ipairs(xrayHighlights) do
         pcall(function() h:Destroy() end)
     end
-    xrayList = {}
+    xrayHighlights = {}
+end
+
+local function mkHighlight(adornee, outlineColor, fillAlpha)
+    local h = Instance.new("Highlight")
+    h.Adornee             = adornee
+    h.OutlineColor        = outlineColor or Color3.fromRGB(255,255,255)
+    h.FillColor           = Color3.fromRGB(255,255,255)
+    h.FillTransparency    = fillAlpha    or 1      -- 1 = sem fill, só outline
+    h.OutlineTransparency = 0
+    h.DepthMode           = Enum.HighlightDepthMode.AlwaysOnTop
+    h.Parent              = char  -- parented no CHAR local, nunca no workspace
+    table.insert(xrayHighlights, h)
+    return h
 end
 
 local function buildXRay()
     clearXRay()
-
-    -- bases: procura modelos/partes que pertencem a outros jogadores
-    -- estratégia: varre Players, pega o model de base associado ao nome deles no workspace
+    -- bases dos outros jogadores
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= lp then
-            -- base do player: modelo com nome do player ou que contém o nome
             local plrName = plr.Name:lower()
             for _, v in ipairs(workspace:GetChildren()) do
                 local n = v.Name:lower()
-                if n:find(plrName) or (v:FindFirstChild(plr.Name) and (n:find("base") or n:find("plot"))) then
-                    -- aplica transparência em todos BaseParts deste modelo
-                    local parts = v:IsA("BasePart") and {v} or v:GetDescendants()
-                    for _, p in ipairs(parts) do
-                        if (p:IsA("BasePart") or p == v) and p:IsA("BasePart") then
-                            table.insert(xraySaved, { part=p, orig=p.Transparency })
-                            pcall(function() p.Transparency = CFG.XRayAlpha end)
-                        end
-                    end
+                if n:find(plrName) or
+                   (v:FindFirstChild(plr.Name) and (n:find("base") or n:find("plot"))) then
+                    mkHighlight(v,
+                        Color3.fromRGB(80, 160, 255),  -- outline azul
+                        CFG.XRayAlpha)                  -- fill semi-opaco branco
                 end
             end
-
             -- char do player
             if plr.Character then
-                for _, p in ipairs(plr.Character:GetDescendants()) do
-                    if p:IsA("BasePart") then
-                        table.insert(xraySaved, { part=p, orig=p.Transparency })
-                        pcall(function() p.Transparency = CFG.XRayAlpha end)
-                    end
-                end
+                mkHighlight(plr.Character,
+                    Color3.fromRGB(255, 200, 50),   -- outline laranja
+                    0.5)
             end
         end
     end
+    -- atualiza quando players entram/saem
+    Players.PlayerAdded:Connect(function(plr)
+        if xrayActive then
+            plr.CharacterAdded:Connect(function(c)
+                if xrayActive then
+                    mkHighlight(c, Color3.fromRGB(255,200,50), 0.5)
+                end
+            end)
+        end
+    end)
 end
 
 -- ─── MAP CENTER ──────────────────────────────────────────────────────────────
@@ -848,5 +879,6 @@ lp.CharacterAdded:Connect(function(c)
 end)
 
 print("[MAHI68] Brainrot AIO v5 carregado.")
+
 
 
