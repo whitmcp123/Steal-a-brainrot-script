@@ -15,11 +15,13 @@ local CFG = {
     StealRemote    = "StealBrainrot",
     BrainrotFolder = "Brainrots",
     GameId         = 0,
-    FlySpeed       = 45,     -- horizontal no teto (reduzido)
-    RiseSpeed      = 60,     -- subida (reduzido)
-    DescendSpeed   = 50,     -- descida
-    CeilingY       = 350,    -- Y do teto — ajusta pro mapa
-    ArrivalDist    = 5,
+    FlySpeed       = 28,     -- horizontal no teto
+    RiseSpeed      = 35,     -- subida
+    DescendSpeed   = 32,     -- descida
+    ExitSpeed      = 22,     -- saindo da base rastejando
+    CeilingY       = 350,    -- Y do teto
+    ArrivalDist    = 4,
+    ExitDist       = 18,     -- studs pra fora da base antes de subir
     GodLoop        = 0.03,
     ESPColor       = Color3.fromRGB(255, 50, 50),
     XRayAlpha      = 0.55,   -- 0 = opaco, 1 = invisível
@@ -86,9 +88,43 @@ local function clearFly()
     pcall(function() if hum then hum.PlatformStand = false end end)
 end
 
--- fase 1: sobe até CeilingY
--- fase 2: cruza horizontal — dist calcula só X/Z, sem Y
--- fase 3: desce no destino
+-- raycast para detectar obstáculo numa direção
+local function hasObstacle(origin, dir, dist)
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = {char}
+    local result = workspace:Raycast(origin, dir * dist, rp)
+    return result ~= nil, result
+end
+
+-- acha a direção de saída livre a partir da posição atual
+-- varre 8 direções no plano XZ e devolve a que tem mais espaço livre
+local function findExitDir()
+    local pos     = hrp.Position
+    local bestDir = Vector3.new(0,0,1)
+    local bestDist = 0
+    for i = 0, 7 do
+        local angle = (i / 8) * math.pi * 2
+        local dir   = Vector3.new(math.sin(angle), 0, math.cos(angle))
+        local rp    = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.FilterDescendantsInstances = {char}
+        -- manda raio até 40 studs, pega a distância livre
+        local result = workspace:Raycast(pos, dir * 40, rp)
+        local freeDist = result and result.Distance or 40
+        if freeDist > bestDist then
+            bestDist = freeDist
+            bestDir  = dir
+        end
+    end
+    return bestDir, bestDist
+end
+
+-- flyRoute: 4 fases
+-- exit  → anda horizontalmente pela direção mais livre até sair da base (ExitDist studs)
+-- rise  → sobe até CeilingY
+-- cruise → cruza no teto em XZ até estar sobre o destino
+-- descend → desce direto
 local function flyRoute(destPos, onArrival)
     refreshChar()
     clearFly()
@@ -105,13 +141,33 @@ local function flyRoute(destPos, onArrival)
     flyBG.CFrame = hrp.CFrame
     flyBG.Parent = hrp
 
-    local phase = "rise"
+    -- captura posição de saída ANTES de começar
+    local startPos  = hrp.Position
+    local exitDir   = findExitDir()
+    local exitTarget = startPos + exitDir * CFG.ExitDist  -- ponto alvo da saída
+    local phase = "exit"
 
     flyConn = RunService.Heartbeat:Connect(function()
         if not hrp or not hrp.Parent then clearFly(); return end
         local pos = hrp.Position
 
-        if phase == "rise" then
+        if phase == "exit" then
+            -- move horizontalmente pela direção de saída
+            local dx = exitTarget.X - pos.X
+            local dz = exitTarget.Z - pos.Z
+            local horizDist = math.sqrt(dx*dx + dz*dz)
+            if horizDist <= 3 then
+                -- saiu — agora sobe
+                phase = "rise"
+            else
+                local dir2D = Vector3.new(dx, 0, dz).Unit
+                -- mantém Y estável enquanto sai
+                local yCorr = (startPos.Y - pos.Y) * 4
+                flyBV.Velocity = dir2D * CFG.ExitSpeed + Vector3.new(0, yCorr, 0)
+                flyBG.CFrame   = CFrame.new(pos, pos + dir2D)
+            end
+
+        elseif phase == "rise" then
             if pos.Y >= CFG.CeilingY then
                 phase = "cruise"
             else
@@ -120,16 +176,13 @@ local function flyRoute(destPos, onArrival)
             end
 
         elseif phase == "cruise" then
-            -- distância APENAS no plano XZ
             local dx = destPos.X - pos.X
             local dz = destPos.Z - pos.Z
             local horizDist = math.sqrt(dx*dx + dz*dz)
-
             if horizDist <= CFG.ArrivalDist then
                 phase = "descend"
             else
                 local dir2D = Vector3.new(dx, 0, dz).Unit
-                -- mantém Y no teto com leve correção
                 local yCorr = (CFG.CeilingY - pos.Y) * 3
                 flyBV.Velocity = dir2D * CFG.FlySpeed + Vector3.new(0, yCorr, 0)
                 flyBG.CFrame   = CFrame.new(pos, pos + dir2D)
@@ -795,4 +848,5 @@ lp.CharacterAdded:Connect(function(c)
 end)
 
 print("[MAHI68] Brainrot AIO v5 carregado.")
+
 
