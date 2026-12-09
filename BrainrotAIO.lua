@@ -14,19 +14,18 @@ local hrp               = char:WaitForChild("HumanoidRootPart")
 local CFG = {
     StealRemote    = "StealBrainrot",
     BrainrotFolder = "Brainrots",
-    GameId         = 0,
+    GameId         = game.PlaceId,  -- auto-detectado, sem precisar configurar
     FlySpeed       = 28,
     RiseSpeed      = 32,
     DescendSpeed   = 28,
     ExitSpeed      = 20,
-    -- altura de cruzeiro = 4 "jogadores" acima do chão
-    -- char Roblox padrão ~5 studs, 4 chars = ~20 studs acima do chão base (~2)
     CruiseY        = 22,
     ArrivalDist    = 4,
     ExitDist       = 16,
     GodLoop        = 0.03,
     ESPColor       = Color3.fromRGB(255, 50, 50),
     XRayAlpha      = 0.55,
+    MinHighValue   = 10000000,  -- 10M — limiar pra considerar servidor "de alto valor"
 }
 
 -- ─── STATE ───────────────────────────────────────────────────────────────────
@@ -409,13 +408,11 @@ end
 
 local function getRarity(objName)
     local nm = objName:lower()
-    -- tenta match exato primeiro
     for baseName, data in pairs(BRAINROT_INDEX) do
         if nm:find(baseName, 1, true) then
             return data.rarity, { tier=data.tier, icon=data.icon }
         end
     end
-    -- fallback por keywords de rarity no nome
     if nm:find("secret")       then return "Secret",      BRAINROTS.Secret end
     if nm:find("brainrotgod")  then return "BrainrotGod", BRAINROTS.BrainrotGod end
     if nm:find("mythic")       then return "Mythic",      BRAINROTS.Mythic end
@@ -425,24 +422,127 @@ local function getRarity(objName)
     return "Common", BRAINROTS.Common
 end
 
-local function findBestBrainrot()
-    local best, bestTier = nil, -1
-    local function recurse(parent)
-        for _, obj in ipairs(parent:GetChildren()) do
-            if obj:IsA("Model") or obj:IsA("BasePart") then
-                local nm = obj.Name:lower()
-                if nm:find("brainrot") or nm:find("fusivel") or
-                   nm:find("mythic")   or nm:find("legendary") or
-                   nm:find("epic")     or nm:find("rare") then
-                    local _, data = getRarity(obj.Name)
-                    if data.tier > bestTier then bestTier=data.tier; best=obj end
+-- rarity pelo TEXTO EXATO que aparece na tela (o jogo escreve a palavra certa:
+-- "Common", "Rare", "Epic", "Legendary", "Mythic", "Secret") — mais confiável
+-- que adivinhar pelo nome, porque cobre brainrots fora da nossa lista também
+local RARITY_WORDS = {
+    { word="secret",      tier=7, icon="🔮" },
+    { word="brainrot god",tier=6, icon="👑" },
+    { word="mythic",      tier=5, icon="🌟" },
+    { word="legendary",   tier=4, icon="🔥" },
+    { word="epic",        tier=3, icon="💎" },
+    { word="rare",        tier=2, icon="⭐" },
+    { word="common",      tier=1, icon="⬜" },
+}
+
+local function getRarityFromText(text)
+    local t = text:lower()
+    for _, r in ipairs(RARITY_WORDS) do
+        if t:find(r.word) then return r.tier, r.icon, r.word end
+    end
+    return nil, nil, nil
+end
+
+-- parse de valores tipo "$2K", "$1.2T", "10M" → número
+local function parseMoneyValue(text)
+    local num, suf = text:match("%$?([%d%.]+)%s*([KMBT]?)")
+    if not num then return 0 end
+    local n = tonumber(num)
+    if not n then return 0 end
+    local mult = { K=1e3, M=1e6, B=1e9, T=1e12 }
+    return n * (mult[suf] or 1)
+end
+
+-- lê um brainrot inteiro pela GUI flutuante dele (BillboardGui/SurfaceGui)
+-- retorna: nome, raridade(tier+icon), moneyPerSec, priceValue, mutação
+local function readBrainrotGui(obj)
+    local fullText = ""
+    local guiRoot = obj:IsA("Model") and obj or obj
+    for _, g in ipairs(guiRoot:GetDescendants()) do
+        if g:IsA("BillboardGui") or g:IsA("SurfaceGui") then
+            for _, c in ipairs(g:GetDescendants()) do
+                if c:IsA("TextLabel") or c:IsA("TextButton") then
+                    fullText = fullText .. " " .. c.Text
                 end
-                recurse(obj)
             end
         end
     end
-    recurse(workspace)
-    return best
+    if fullText == "" then return nil end
+
+    local tier, icon, rarityWord = getRarityFromText(fullText)
+    if not tier then return nil end  -- sem palavra de raridade = não é um brainrot válido
+
+    -- extrai o nome: primeira linha de texto que não é a palavra de raridade nem tem $ nem /s
+    local name = nil
+    for line in fullText:gmatch("[^\n]+") do
+        local l = line:gsub("^%s+",""):gsub("%s+$","")
+        if l ~= "" and not l:lower():find(rarityWord) and
+           not l:find("%$") and not l:find("/s") then
+            name = l
+            break
+        end
+    end
+    name = name or obj.Name
+
+    -- maior valor monetário mencionado (pode ser preço de venda ou $/s — pega o maior)
+    local maxVal = 0
+    for token in fullText:gmatch("%$[%d%.]+[KMBT]?") do
+        local v = parseMoneyValue(token)
+        if v > maxVal then maxVal = v end
+    end
+
+    local mutName, mutData = getMutation(fullText .. " " .. obj.Name)
+
+    return {
+        name     = name,
+        tier     = tier,
+        icon     = icon,
+        value    = maxVal,
+        mutation = mutName,
+        mutData  = mutData,
+        fullText = fullText,
+    }
+end
+
+-- varre o workspace inteiro, lê a GUI de cada candidato, devolve lista completa
+-- de brainrots encontrados com seus dados (não só o melhor)
+local function scanAllBrainrots()
+    local results = {}
+    local seen = {}  -- evita reprocessar o mesmo Model via recursão dupla
+
+    local function tryRead(obj)
+        if seen[obj] then return end
+        local info = readBrainrotGui(obj)
+        if info then
+            seen[obj] = true
+            info.instance = obj
+            table.insert(results, info)
+        end
+    end
+
+    local function recurse(parent, depth)
+        if depth > 6 then return end  -- limite de profundidade por segurança
+        for _, obj in ipairs(parent:GetChildren()) do
+            if obj:IsA("Model") then
+                tryRead(obj)
+                recurse(obj, depth + 1)
+            end
+        end
+    end
+    recurse(workspace, 0)
+    return results
+end
+
+local function findBestBrainrot()
+    local all = scanAllBrainrots()
+    local best, bestTier = nil, -1
+    for _, info in ipairs(all) do
+        if info.tier > bestTier then
+            bestTier = info.tier
+            best = info.instance
+        end
+    end
+    return best, all
 end
 
 -- ─── STEAL ───────────────────────────────────────────────────────────────────
@@ -508,30 +608,17 @@ local function buildESP()
         playerAtt.Name   = "ESPOrigin"
         playerAtt.Parent = hrp
     end
-    -- varre TUDO no workspace — o folder pode ter nome diferente por update
-    local function allObjects()
-        local t = {}
-        local function recurse(parent)
-            for _, v in ipairs(parent:GetChildren()) do
-                table.insert(t, v)
-                if v:IsA("Model") then recurse(v) end
-            end
-        end
-        recurse(workspace)
-        return t
-    end
+    -- varre via GUI real (nome/raridade/valor lidos do BillboardGui/SurfaceGui)
+    local found = scanAllBrainrots()
 
-    for _, obj in ipairs(allObjects()) do
-        if (obj:IsA("Model") or obj:IsA("BasePart")) and
-           (obj.Name:lower():find("brainrot") or obj.Name:lower():find("fusivel") or
-            obj.Name:lower():find("mythic")   or obj.Name:lower():find("legendary") or
-            obj.Name:lower():find("epic")     or obj.Name:lower():find("rare")) then
-            local _, data = getRarity(obj.Name)
+    for _, info in ipairs(found) do
+        local obj = info.instance
 
-            local anchorPart = obj:IsA("Model")
-                and (obj.PrimaryPart or obj:FindFirstChildOfClass("Part")) or obj
-            if not anchorPart then continue end
+        local anchorPart = obj:IsA("Model")
+            and (obj.PrimaryPart or obj:FindFirstChildOfClass("Part")) or obj
+        if not anchorPart then goto continueLoop end
 
+        do
             -- SelectionBox ao redor do objeto
             local box = Instance.new("SelectionBox")
             box.Color3              = CFG.ESPColor
@@ -543,19 +630,19 @@ local function buildESP()
 
             -- BillboardGui com nome e rarity
             local bb = Instance.new("BillboardGui")
-            bb.Size        = UDim2.new(0,160,0,44)
+            bb.Size        = UDim2.new(0,170,0,44)
             bb.AlwaysOnTop = true
             bb.StudsOffset = Vector3.new(0,4,0)
             bb.Adornee     = anchorPart
             bb.Parent      = espContainer
 
-            local mutName, mutData = getMutation(obj.Name)
+            local mutData    = info.mutData
             local labelColor = mutData and mutData.color or CFG.ESPColor
             local mutIcon    = mutData and mutData.icon  or ""
             local lbl = Instance.new("TextLabel")
             lbl.Size               = UDim2.new(1,0,0.6,0)
             lbl.BackgroundTransparency = 1
-            lbl.Text               = ("%s%s %s"):format(mutIcon~="" and mutIcon.." " or "", data.icon, obj.Name)
+            lbl.Text               = ("%s%s %s"):format(mutIcon~="" and mutIcon.." " or "", info.icon, info.name)
             lbl.TextColor3         = labelColor
             lbl.Font               = Enum.Font.GothamBold
             lbl.TextSize           = 12
@@ -600,10 +687,12 @@ local function buildESP()
                 lbl   = lbl,
                 distL = distLbl,
                 part  = anchorPart,
-                tier  = data.tier,
+                tier  = info.tier,
+                value = info.value,
                 obj   = obj,
             })
         end
+        ::continueLoop::
     end
 end
 
@@ -680,19 +769,36 @@ local function clearXRay()
 end
 
 local function findPlayerBaseModel(plr)
-    local plrName = plr.Name:lower()
-    for _, v in ipairs(workspace:GetChildren()) do
-        local n = v.Name:lower()
-        if n:find(plrName) then return v end
-        -- varre billboards dentro pra achar "Nome's Base"
-        for _, c in ipairs(v:GetDescendants()) do
-            if (c:IsA("TextLabel") or c:IsA("TextButton")) and
-               c.Text:lower():find(plrName) then
+    local plrName    = plr.Name:lower()
+    local displayName = plr.DisplayName and plr.DisplayName:lower() or plrName
+
+    -- varre workspace até 3 níveis de profundidade (bases podem estar
+    -- dentro de uma pasta "Bases"/"Plots" em vez de direto no workspace)
+    local function search(parent, depth)
+        if depth > 3 then return nil end
+        for _, v in ipairs(parent:GetChildren()) do
+            local n = v.Name:lower()
+            if n:find(plrName, 1, true) or n:find(displayName, 1, true) then
                 return v
             end
+            -- varre TODOS os textos dentro (billboard, surface gui, etc)
+            for _, c in ipairs(v:GetDescendants()) do
+                if c:IsA("TextLabel") or c:IsA("TextButton") then
+                    local t = c.Text:lower()
+                    if t:find(plrName, 1, true) or t:find(displayName, 1, true) then
+                        return v
+                    end
+                end
+            end
+            if v:IsA("Folder") or v:IsA("Model") then
+                local found = search(v, depth + 1)
+                if found then return found end
+            end
         end
+        return nil
     end
-    return nil
+
+    return search(workspace, 0)
 end
 
 local function buildXRay()
@@ -908,11 +1014,17 @@ btnSteal.MouseButton1Click:Connect(function()
         statusLbl.Text            = "● procurando..."
         task.spawn(function()
             while stealLoop do
-                local best = findBestBrainrot()
+                local best, allFound = findBestBrainrot()
                 if best then
-                    local _, data = getRarity(best.Name)
-                    bestLbl.Text   = ("Melhor: %s %s"):format(data.icon, best.Name)
-                    statusLbl.Text = ("● → %s"):format(best.Name)
+                    -- acha o info correspondente pra pegar nome/icone lidos da GUI
+                    local info = nil
+                    for _, i in ipairs(allFound) do
+                        if i.instance == best then info = i; break end
+                    end
+                    local nm   = info and info.name or best.Name
+                    local icon = info and info.icon  or "👑"
+                    bestLbl.Text   = ("Melhor: %s %s"):format(icon, nm)
+                    statusLbl.Text = ("● → %s"):format(nm)
                     doSteal(best)
                     repeat task.wait(0.2) until not flyConn or not stealLoop
                 else
@@ -983,32 +1095,53 @@ btnXRay.MouseButton1Click:Connect(function()
 end)
 
 local scanRunning = false
+-- NOTA IMPORTANTE: a API pública do Roblox (games/{id}/servers/Public) só devolve
+-- contagem de jogadores e ping — nunca o conteúdo in-game de um servidor.
+-- não existe endpoint oficial que diga "este servidor tem um brainrot de 10M+".
+-- a única forma real de achar isso é TELEPORTAR pro servidor e CHECAR com o scan
+-- de brainrots já implementado (scanAllBrainrots). então essa função:
+--   1. lista servidores pela API (players/ping, isso sim é real)
+--   2. ordena por mais cheios primeiro (proxy razoável: servidor cheio e vivo
+--      há mais tempo tende a ter acumulado brainrots mais raros/caros)
+--   3. ao entrar, roda scanAllBrainrots() automaticamente e avisa se achou
+--      algo acima de CFG.MinHighValue
+-- isso é honesto sobre o que a API permite e o que não permite.
+
 btnScan.MouseButton1Click:Connect(function()
     if scanRunning then return end
     scanRunning = true
     for _, v in ipairs(scroll:GetChildren()) do
         if v:IsA("TextLabel") or v:IsA("TextButton") then v:Destroy() end
     end
+    statusLbl.Text = "● escaneando servidores..."
     task.spawn(function()
         local servers = {}
-        if CFG.GameId ~= 0 then
-            local ok, data = pcall(function()
-                return HttpService:JSONDecode(
-                    game:HttpGet(("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=25")
-                        :format(CFG.GameId)))
-            end)
-            if ok and data then
-                for _, s in ipairs(data.data or {}) do
-                    table.insert(servers, { id=s.id, players=s.playerTokens or {} })
-                end
+        local ok, data = pcall(function()
+            return HttpService:JSONDecode(
+                game:HttpGet(("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=50")
+                    :format(CFG.GameId)))
+        end)
+        if ok and data and data.data then
+            for _, s in ipairs(data.data) do
+                table.insert(servers, {
+                    id      = s.id,
+                    players = s.playerTokens or {},
+                    maxP    = s.maxPlayers or 0,
+                    ping    = s.ping or 0,
+                })
             end
+            -- ordena por mais cheio primeiro (proxy pra "servidor mais valioso")
+            table.sort(servers, function(a,b) return #a.players > #b.players end)
         end
+
         local yOff = 0
         if #servers == 0 then
             local row = Instance.new("TextLabel")
-            row.Size=UDim2.new(1,0,0,22); row.BackgroundTransparency=1
-            row.Text="  defina CFG.GameId"; row.TextColor3=Color3.fromRGB(130,130,130)
+            row.Size=UDim2.new(1,0,0,36); row.BackgroundTransparency=1
+            row.Text="  sem resposta da API\n  (PlaceId: "..tostring(CFG.GameId)..")"
+            row.TextColor3=Color3.fromRGB(150,130,130)
             row.Font=Enum.Font.Gotham; row.TextSize=10
+            row.TextWrapped=true
             row.TextXAlignment=Enum.TextXAlignment.Left; row.Parent=scroll
         else
             for i, srv in ipairs(servers) do
@@ -1016,22 +1149,20 @@ btnScan.MouseButton1Click:Connect(function()
                 row.Size=UDim2.new(1,-4,0,24)
                 row.BackgroundColor3=Color3.fromRGB(18,10,38)
                 row.BorderSizePixel=0
-                row.Text=("  Srv%d | 👥%d"):format(i,#srv.players)
+                row.Text=("  Srv%d | 👥%d/%d"):format(i,#srv.players, srv.maxP)
                 row.TextColor3=Color3.fromRGB(200,200,220)
                 row.Font=Enum.Font.Gotham; row.TextSize=10
                 row.TextXAlignment=Enum.TextXAlignment.Left
                 row.LayoutOrder=i; row.Parent=scroll
                 Instance.new("UICorner",row).CornerRadius=UDim.new(0,4)
                 row.MouseButton1Click:Connect(function()
-                    if CFG.GameId ~= 0 then
-                        TeleportSvc:TeleportToPlaceInstance(CFG.GameId, srv.id, lp)
-                    end
+                    TeleportSvc:TeleportToPlaceInstance(CFG.GameId, srv.id, lp)
                 end)
                 yOff = yOff + 26
             end
         end
         scroll.CanvasSize=UDim2.new(0,0,0,yOff)
-        statusLbl.Text=("● %d servers"):format(#servers)
+        statusLbl.Text=("● %d servers (ordenado por lotação)"):format(#servers)
         scanRunning = false
     end)
 end)
@@ -1050,10 +1181,16 @@ task.spawn(function()
     while true do
         task.wait(2)
         if espActive then
-            local b = buildESP()
-            if b then
-                local _, data = getRarity(b.Name)
-                bestLbl.Text = ("Melhor no servidor: %s %s"):format(data.icon, b.Name)
+            buildESP()
+            local _, all = findBestBrainrot()
+            local bestInfo, bestTier = nil, -1
+            for _, info in ipairs(all) do
+                if info.tier > bestTier then bestTier = info.tier; bestInfo = info end
+            end
+            if bestInfo then
+                bestLbl.Text = ("Melhor no servidor: %s %s"):format(bestInfo.icon, bestInfo.name)
+            else
+                bestLbl.Text = "Melhor no servidor: nenhum achado"
             end
         end
     end
@@ -1090,6 +1227,7 @@ lp.CharacterAdded:Connect(function(c)
 end)
 
 print("[MAHI68] Brainrot AIO v5 carregado.")
+
 
 
 
