@@ -7,9 +7,48 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportSvc       = game:GetService("TeleportService")
 local HttpService       = game:GetService("HttpService")
 local lp                = Players.LocalPlayer
-local char              = lp.Character or lp.CharacterAdded:Wait()
-local hum               = char:WaitForChild("Humanoid")
-local hrp               = char:WaitForChild("HumanoidRootPart")
+
+-- espera o char com timeout em vez de travar pra sempre se CharacterAdded
+-- não disparar a tempo (timing do executor / char ainda carregando)
+local char, hum, hrp
+
+local function waitForCharacter(timeoutSec)
+    local start = os.clock()
+    local c = lp.Character
+    while not c and (os.clock() - start) < timeoutSec do
+        task.wait(0.1)
+        c = lp.Character
+    end
+    if not c then
+        -- última tentativa: conecta no evento com timeout próprio
+        local got = nil
+        local conn
+        conn = lp.CharacterAdded:Connect(function(newChar) got = newChar end)
+        local start2 = os.clock()
+        while not got and (os.clock() - start2) < timeoutSec do
+            task.wait(0.1)
+        end
+        conn:Disconnect()
+        c = got
+    end
+    if not c then return nil, nil, nil end
+
+    local h  = c:WaitForChild("Humanoid", timeoutSec)
+    local hr = c:WaitForChild("HumanoidRootPart", timeoutSec)
+    return c, h, hr
+end
+
+char, hum, hrp = waitForCharacter(15)
+
+if not char or not hum or not hrp then
+    warn("[MAHI68] Brainrot AIO: não consegui pegar o char em 15s — tentando mesmo assim com placeholders. Reaperte o script depois que o char carregar se a GUI não aparecer.")
+    -- cria placeholders vazios pra não quebrar referências abaixo;
+    -- o CharacterAdded conectado mais abaixo no script vai popular de verdade
+    -- assim que o char spawnar/respawnar
+    char = char or Instance.new("Model")
+    hum  = hum  or Instance.new("Humanoid")
+    hrp  = hrp  or Instance.new("Part")
+end
 
 local CFG = {
     StealRemote    = "StealBrainrot",
@@ -616,9 +655,8 @@ local function buildESP()
 
         local anchorPart = obj:IsA("Model")
             and (obj.PrimaryPart or obj:FindFirstChildOfClass("Part")) or obj
-        if not anchorPart then goto continueLoop end
 
-        do
+        if anchorPart then
             -- SelectionBox ao redor do objeto
             local box = Instance.new("SelectionBox")
             box.Color3              = CFG.ESPColor
@@ -692,7 +730,6 @@ local function buildESP()
                 obj   = obj,
             })
         end
-        ::continueLoop::
     end
 end
 
@@ -1227,6 +1264,7 @@ lp.CharacterAdded:Connect(function(c)
 end)
 
 print("[MAHI68] Brainrot AIO v5 carregado.")
+
 
 
 
