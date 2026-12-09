@@ -65,6 +65,8 @@ local CFG = {
     ESPColor       = Color3.fromRGB(255, 50, 50),
     XRayAlpha      = 0.55,
     MinHighValue   = 10000000,  -- 10M — limiar pra considerar servidor "de alto valor"
+    FinderMaxHops  = 25,        -- quantos servidores tentar por rodada
+    FinderScanWait = 3,         -- segundos esperando o workspace carregar após teleport
 }
 
 -- ─── STATE ───────────────────────────────────────────────────────────────────
@@ -1032,9 +1034,10 @@ espColorCurr.TextSize=10; espColorCurr.TextXAlignment=Enum.TextXAlignment.Left
 espColorCurr.Parent=main
 
 -- SEÇÃO 4: SERVERS (x=530..720)
-local btnScan = mkBtn("🔍 Scan",  538, 32, 172, 30, Color3.fromRGB(22,44,78))
+local btnScan   = mkBtn("🔍 Scan",           538, 32, 172, 26, Color3.fromRGB(22,44,78))
+local btnFinder = mkBtn("💰 Finder 10M+",    538, 60, 172, 26, Color3.fromRGB(70,55,10))
 local scroll  = Instance.new("ScrollingFrame")
-scroll.Size=UDim2.new(0,172,0,100); scroll.Position=UDim2.new(0,538,0,68)
+scroll.Size=UDim2.new(0,172,0,78); scroll.Position=UDim2.new(0,538,0,90)
 scroll.BackgroundColor3=Color3.fromRGB(8,8,14); scroll.BorderSizePixel=0
 scroll.ScrollBarThickness=3; scroll.CanvasSize=UDim2.new(0,0,0,0); scroll.Parent=main
 Instance.new("UICorner",scroll).CornerRadius=UDim.new(0,5)
@@ -1132,6 +1135,158 @@ btnXRay.MouseButton1Click:Connect(function()
 end)
 
 local scanRunning = false
+-- ─── FINDER 10M+ ─────────────────────────────────────────────────────────────
+-- NÃO existe forma de ver o conteúdo de um servidor sem entrar nele — a API
+-- pública do Roblox só dá contagem de jogadores/ping. então o finder faz
+-- join-and-check: teleporta, escaneia com scanAllBrainrots(), se achar algo
+-- >= CFG.MinHighValue para e avisa; senão volta pra lista e tenta o próximo.
+-- o estado (lista de servidores já testados, achados, hop atual) precisa
+-- sobreviver ao teleport porque cada hop reinicia o Lua state inteiro —
+-- isso é feito via TeleportService:SetTeleportSetting, que persiste entre
+-- loads do mesmo jogo pro mesmo player.
+
+local FINDER_KEY = "BrainrotFinderState"
+
+local function saveFinderState(state)
+    pcall(function()
+        TeleportSvc:SetTeleportSetting(FINDER_KEY, HttpService:JSONEncode(state))
+    end)
+end
+
+local function loadFinderState()
+    local ok, raw = pcall(function()
+        return TeleportSvc:GetTeleportSetting(FINDER_KEY)
+    end)
+    if not ok or not raw then return nil end
+    local ok2, decoded = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not ok2 then return nil end
+    return decoded
+end
+
+local function clearFinderState()
+    pcall(function()
+        TeleportSvc:SetTeleportSetting(FINDER_KEY, nil)
+    end)
+end
+
+-- escaneia o servidor ATUAL e devolve o maior valor encontrado + nome
+local function scanCurrentServerValue()
+    task.wait(CFG.FinderScanWait)  -- dá tempo do workspace carregar brainrots
+    local all = scanAllBrainrots()
+    local bestVal, bestName, bestIcon = 0, nil, nil
+    for _, info in ipairs(all) do
+        if info.value > bestVal then
+            bestVal  = info.value
+            bestName = info.name
+            bestIcon = info.icon
+        end
+    end
+    return bestVal, bestName, bestIcon
+end
+
+-- pega a lista de servidores públicos (mesma função que o Scan usa)
+local function fetchServerList()
+    local servers = {}
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(
+            game:HttpGet(("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100")
+                :format(CFG.GameId)))
+    end)
+    if ok and data and data.data then
+        for _, s in ipairs(data.data) do
+            table.insert(servers, { id = s.id, players = #(s.playerTokens or {}) })
+        end
+    end
+    return servers
+end
+
+-- avança pro próximo servidor da fila, ou finaliza se acabou/achou
+local function finderAdvance(state)
+    state.hop = state.hop + 1
+
+    if state.hop > CFG.FinderMaxHops or state.hop > #state.queue then
+        -- rodada terminou: volta pro servidor onde o player começou
+        clearFinderState()
+        if state.originJobId and state.originJobId ~= "" then
+            TeleportSvc:TeleportToPlaceInstance(CFG.GameId, state.originJobId, lp)
+        end
+        return
+    end
+
+    local nextId = state.queue[state.hop]
+    saveFinderState(state)
+    TeleportSvc:TeleportToPlaceInstance(CFG.GameId, nextId, lp)
+end
+
+-- chamado uma vez no load do script: se havia uma busca em andamento, continua
+local function resumeFinderIfActive()
+    local state = loadFinderState()
+    if not state or not state.active then return end
+
+    task.spawn(function()
+        local val, name, icon = scanCurrentServerValue()
+
+        if val >= CFG.MinHighValue then
+            -- ACHOU — guarda no resultado final e PARA (não entra em mais nenhum)
+            table.insert(state.found, {
+                jobId = game.JobId,
+                value = val,
+                name  = name or "?",
+                icon  = icon or "👑",
+            })
+            state.active = false
+            saveFinderState(state)  -- mantém os "found" salvos pra UI ler depois
+            statusLbl.Text = ("● FINDER: achou %s (%.0fM) neste server!"):format(name or "?", val/1e6)
+            -- não teleporta embora — fica aqui, servidor achado
+            return
+        end
+
+        -- não achou o suficiente: registra no histórico e avança
+        table.insert(state.checked, { jobId = game.JobId, value = val })
+        statusLbl.Text = ("● FINDER: %d/%d checados, nada >= 10M ainda"):format(state.hop, #state.queue)
+        finderAdvance(state)
+    end)
+end
+
+local finderRunning = false
+
+local function startFinder()
+    if finderRunning then return end
+    finderRunning = true
+    statusLbl.Text = "● FINDER: buscando servidores..."
+
+    task.spawn(function()
+        local servers = fetchServerList()
+        if #servers == 0 then
+            statusLbl.Text = "● FINDER: API não respondeu, tenta de novo"
+            finderRunning = false
+            return
+        end
+
+        -- embaralha pra não bater sempre nos mesmos primeiros servidores
+        for i = #servers, 2, -1 do
+            local j = math.random(1, i)
+            servers[i], servers[j] = servers[j], servers[i]
+        end
+
+        local queue = {}
+        for i = 1, math.min(CFG.FinderMaxHops, #servers) do
+            table.insert(queue, servers[i].id)
+        end
+
+        local state = {
+            active       = true,
+            hop          = 0,
+            queue        = queue,
+            found        = {},
+            checked      = {},
+            originJobId  = game.JobId,
+        }
+        saveFinderState(state)
+        finderAdvance(state)
+    end)
+end
+
 -- NOTA IMPORTANTE: a API pública do Roblox (games/{id}/servers/Public) só devolve
 -- contagem de jogadores e ping — nunca o conteúdo in-game de um servidor.
 -- não existe endpoint oficial que diga "este servidor tem um brainrot de 10M+".
@@ -1204,6 +1359,36 @@ btnScan.MouseButton1Click:Connect(function()
     end)
 end)
 
+-- botão finder: inicia busca nova, ou mostra resultado se já tiver achado algo
+btnFinder.MouseButton1Click:Connect(function()
+    local state = loadFinderState()
+    if state and not state.active and state.found and #state.found > 0 then
+        -- já tem resultado: mostra na lista em vez de iniciar outra busca
+        for _, v in ipairs(scroll:GetChildren()) do
+            if v:IsA("TextLabel") or v:IsA("TextButton") then v:Destroy() end
+        end
+        local yOff = 0
+        for i, f in ipairs(state.found) do
+            local row = Instance.new("TextLabel")
+            row.Size=UDim2.new(1,-4,0,24); row.BackgroundTransparency=1
+            row.Text=("  %s %s (%.0fM)"):format(f.icon, f.name, f.value/1e6)
+            row.TextColor3=Color3.fromRGB(255,215,80)
+            row.Font=Enum.Font.GothamBold; row.TextSize=10
+            row.TextXAlignment=Enum.TextXAlignment.Left
+            row.LayoutOrder=i; row.Parent=scroll
+            yOff = yOff + 26
+        end
+        scroll.CanvasSize = UDim2.new(0,0,0,yOff)
+        statusLbl.Text = ("● FINDER: %d achado(s) com 10M+ — você está no servidor"):format(#state.found)
+        clearFinderState()  -- limpa pra próxima busca poder começar do zero
+        return
+    end
+
+    btnFinder.Text             = "💰 Buscando..."
+    btnFinder.BackgroundColor3 = Color3.fromRGB(100,80,10)
+    startFinder()
+end)
+
 -- ─── LOOPS ───────────────────────────────────────────────────────────────────
 RunService.Heartbeat:Connect(function()
     pcall(function()
@@ -1243,6 +1428,9 @@ task.spawn(function()
         or  "● idle | base: não encontrada"
 end)
 
+-- se o script carregou porque o finder teleportou pra cá, continua a busca
+resumeFinderIfActive()
+
 lp.CharacterAdded:Connect(function(c)
     char = c
     hum  = c:WaitForChild("Humanoid")
@@ -1264,6 +1452,7 @@ lp.CharacterAdded:Connect(function(c)
 end)
 
 print("[MAHI68] Brainrot AIO v5 carregado.")
+
 
 
 
