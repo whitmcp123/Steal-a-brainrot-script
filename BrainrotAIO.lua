@@ -50,15 +50,56 @@ end
 
 -- ─── BASE DETECTION ──────────────────────────────────────────────────────────
 local function findMyBase()
-    local name = lp.Name:lower()
+    local plrName = lp.Name:lower()
+
+    -- estratégia 1: BillboardGui com texto "SUA BASE" ou nome do player
     for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("BillboardGui") then
+            local txt = v.Name:lower() .. " "
+            for _, c in ipairs(v:GetDescendants()) do
+                if c:IsA("TextLabel") or c:IsA("TextButton") then
+                    txt = txt .. c.Text:lower() .. " "
+                end
+            end
+            if txt:find("sua base") or txt:find("your base") or txt:find(plrName) then
+                local anchor = v.Parent
+                if anchor and anchor:IsA("Instance") then
+                    local root = anchor
+                    while root.Parent and root.Parent ~= workspace do root = root.Parent end
+                    if root and root ~= workspace then
+                        myBase = root
+                        return root
+                    end
+                end
+            end
+        end
+    end
+
+    -- estratégia 2: modelo/parte com nome do player
+    for _, v in ipairs(workspace:GetChildren()) do
         local n = v.Name:lower()
-        if (n:find(name) and (n:find("base") or n:find("spawn") or n:find("plot"))) or
-           (v:FindFirstChild(lp.Name) and (n:find("base") or n:find("plot"))) then
+        if n:find(plrName) or
+           (v:FindFirstChild(lp.Name) and (n:find("base") or n:find("plot") or n:find("house"))) then
             myBase = v
             return v
         end
     end
+
+    -- estratégia 3: procura ObjectValue/StringValue "Owner" apontando pro player
+    for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("ObjectValue") and v.Name:lower():find("owner") and v.Value == lp then
+            local base = v.Parent
+            while base and base.Parent ~= workspace do base = base.Parent end
+            if base then myBase = base; return base end
+        end
+        if v:IsA("StringValue") and v.Name:lower():find("owner") and v.Value:lower() == plrName then
+            local base = v.Parent
+            while base and base.Parent ~= workspace do base = base.Parent end
+            if base then myBase = base; return base end
+        end
+    end
+
+    -- estratégia 4: SpawnLocation mais próximo do char
     local closest, closestDist = nil, math.huge
     for _, v in ipairs(workspace:GetDescendants()) do
         if v:IsA("SpawnLocation") then
@@ -263,19 +304,125 @@ local function stopGod()
 end
 
 -- ─── RARITY ──────────────────────────────────────────────────────────────────
-local RARITY = {
-    Mythic    = { tier=5, icon="👑" },
-    Legendary = { tier=4, icon="🔥" },
-    Epic      = { tier=3, icon="💎" },
-    Rare      = { tier=2, icon="⭐" },
-    Common    = { tier=1, icon="⬜" },
+-- ─── TODOS OS BRAINROTS POR RARITY ──────────────────────────────────────────
+-- fonte: wiki oficial + fandom, atualizado dez/2026
+-- tier: Secret=7, BrainrotGod=6, Mythic=5, Legendary=4, Epic=3, Rare=2, Common=1
+-- mutações detectadas pelo sufixo no nome do objeto
+
+local MUTATIONS = {
+    -- permanentes (sempre disponíveis)
+    ["Gold"]        = { multi=1.25, icon="🥇", color=Color3.fromRGB(255,215,0)   },
+    ["Diamond"]     = { multi=1.5,  icon="💎", color=Color3.fromRGB(0,220,255)   },
+    ["Rainbow"]     = { multi=10,   icon="🌈", color=Color3.fromRGB(255,100,255) },
+    ["Radioactive"] = { multi=8.5,  icon="☢️", color=Color3.fromRGB(100,255,50)  },
+    -- eventos limitados
+    ["Bloodrot"]    = { multi=2,    icon="🩸", color=Color3.fromRGB(180,0,0)     },
+    ["Candy"]       = { multi=4,    icon="🍬", color=Color3.fromRGB(255,150,200) },
+    ["Lava"]        = { multi=6,    icon="🌋", color=Color3.fromRGB(255,80,0)    },
+    ["Galaxy"]      = { multi=7,    icon="🌌", color=Color3.fromRGB(100,0,200)   },
+    ["YinYang"]     = { multi=7.5,  icon="☯️", color=Color3.fromRGB(100,100,100) },
+    ["Cursed"]      = { multi=9,    icon="💀", color=Color3.fromRGB(80,0,0)      },
+    ["Divine"]      = { multi=10,   icon="✨", color=Color3.fromRGB(255,255,100) },
+    ["Cyber"]       = { multi=11,   icon="🤖", color=Color3.fromRGB(0,100,255)   },
+    ["Phantom"]     = { multi=12,   icon="👻", color=Color3.fromRGB(50,50,80)    },
+    ["Crystal"]     = { multi=13,   icon="🔮", color=Color3.fromRGB(180,220,255) },
+    ["Eclipse"]     = { multi=14,   icon="🌑", color=Color3.fromRGB(20,20,20)    },
+    ["Hacker"]      = { multi=15,   icon="💻", color=Color3.fromRGB(0,255,80)    },
+    ["Frost"]       = { multi=8,    icon="❄️", color=Color3.fromRGB(150,220,255) },
+    ["Prismatic"]   = { multi=11,   icon="🌟", color=Color3.fromRGB(255,200,255) },
 }
 
-local function getRarity(name)
-    for tag, data in pairs(RARITY) do
-        if name:find(tag) then return tag, data end
+local BRAINROTS = {
+    -- SECRET (tier 7)
+    Secret = { tier=7, icon="🔮", names={
+        "Dragon Cannelloni","Graipuss Medussi","Garama and Madundung",
+        "Los Tralaleritos","Chimpanzini Spiderini","La Vacca Saturno Saturnita",
+        "Chicleteira Bicicleteira","Spaghetti Tualetti","Los Noo My Hotspotsitos",
+        "Strawberry Elephant",
+    }},
+    -- BRAINROT GOD (tier 6)
+    BrainrotGod = { tier=6, icon="👑", names={
+        "Coco Elefanto","Girafa Celestre","Gattatino Nyanino","Matteo",
+        "Tralalero Tralala","Odin Din Din Dun","Orcalero Orcala",
+        "Los Crocodillitos","Chihuanini Taconini","Espresso Signora",
+        "Statutino Libertino","Tipi Topi Taco","Unclito Samito","Alessio",
+        "Tukanno Bananno","Extinct Ballerina","Vampira Cappucina",
+        "Trenostruzzo Turbo 3000","Jacko Jack Jack","Urubini Flamenguini",
+        "Capi Taco","Gattito Tacoto","Ballerino Lololo","Los Tungtungtungcitos",
+        "Antonio","Cocofanto Elefanto","Cacasito Satalito","Crabbo Limonetta",
+        "Mastodontico Tellepiedone",
+    }},
+    -- MYTHIC (tier 5)
+    Mythic = { tier=5, icon="🌟", names={
+        "Rhino Toasterino","Bombardiro Crocodilo","Spioniro Golubiro",
+        "Karker Sahur","Capitano Moby","Cerberus","Skibidi Toilet",
+        "Dragon Gingerini",
+    }},
+    -- LEGENDARY (tier 4)
+    Legendary = { tier=4, icon="🔥", names={
+        "Burbaloni Loliloli","Burbaloli Loliloli","Chimpanzini Bananini",
+        "Chimpanzini Bananini","Ballerina Cappuccina","Chef Crabracadabra",
+        "Lionel Cactuseli","Glorbo Fruttodrillo","Strawberrelli Flamingelli",
+        "Pandaccini Bananini","Quivioli Ameleonni","Blueberrinni Octopusini",
+        "Clickerino Crabo","Pipi Potato","Cocosini Mama","Quackula",
+        "Sigma Girl","Buho de Fuego","Pi Pi Watermelon","Fusivel de Natal",
+        "Fusivel","Signum Girl",
+    }},
+    -- EPIC (tier 3)
+    Epic = { tier=3, icon="💎", names={
+        "Cappuccino Assassino","Trulimero Trulicina","Bambini Crostini",
+        "Perochello Lemonchello","Avocadini Guffo","Salamino Penguino",
+        "Ti Ti Ti Sahur","Mangolini Parrocini","Frogato Pirato","Doi Doi Do",
+        "Wombo Rollo","Penguino Cocosino","Mummio Rappitto","Cupcake Koala",
+        "Pinealotto Fruttarino","Bandito Axolito","Avocadini Antilopini",
+    }},
+    -- RARE (tier 2)
+    Rare = { tier=2, icon="⭐", names={
+        "Trippi Troppi","Tung Tung Tung Sahur","Gangster Footera",
+        "Bandito Bobritto","Boneca Ambalabu","Cacto Hipopotamo",
+        "Ta Ta Ta Ta Sahur","Tric Trac Baraboom",
+    }},
+    -- COMMON (tier 1)
+    Common = { tier=1, icon="⬜", names={
+        "Noobini Pizzanini","Lirili Larila","Lirilì Larilà","Tim Cheese",
+        "Fluriflura","FluriFlura","Talpa Di Fero","Svinina Bombardino",
+        "Raccooni Jandelini","Pipi Kiwi","Tartaragno","Pipi Corni",
+        "Holy Arepa","Noobini Santanini",
+    }},
+}
+
+-- índice rápido: nome → {tier, icon, rarity}
+local BRAINROT_INDEX = {}
+for rarityName, data in pairs(BRAINROTS) do
+    for _, n in ipairs(data.names) do
+        BRAINROT_INDEX[n:lower()] = { tier=data.tier, icon=data.icon, rarity=rarityName }
     end
-    return "Common", RARITY.Common
+end
+
+local function getMutation(objName)
+    local nm = objName:lower()
+    for mutName, data in pairs(MUTATIONS) do
+        if nm:find(mutName:lower()) then return mutName, data end
+    end
+    return nil, nil
+end
+
+local function getRarity(objName)
+    local nm = objName:lower()
+    -- tenta match exato primeiro
+    for baseName, data in pairs(BRAINROT_INDEX) do
+        if nm:find(baseName, 1, true) then
+            return data.rarity, { tier=data.tier, icon=data.icon }
+        end
+    end
+    -- fallback por keywords de rarity no nome
+    if nm:find("secret")       then return "Secret",      BRAINROTS.Secret end
+    if nm:find("brainrotgod")  then return "BrainrotGod", BRAINROTS.BrainrotGod end
+    if nm:find("mythic")       then return "Mythic",      BRAINROTS.Mythic end
+    if nm:find("legendary")    then return "Legendary",   BRAINROTS.Legendary end
+    if nm:find("epic")         then return "Epic",        BRAINROTS.Epic end
+    if nm:find("rare")         then return "Rare",        BRAINROTS.Rare end
+    return "Common", BRAINROTS.Common
 end
 
 local function findBestBrainrot()
@@ -394,13 +541,16 @@ local function buildESP()
             bb.Adornee     = anchorPart
             bb.Parent      = espContainer
 
+            local mutName, mutData = getMutation(obj.Name)
+            local labelColor = mutData and mutData.color or CFG.ESPColor
+            local mutIcon    = mutData and mutData.icon  or ""
             local lbl = Instance.new("TextLabel")
             lbl.Size               = UDim2.new(1,0,0.6,0)
             lbl.BackgroundTransparency = 1
-            lbl.Text               = ("%s %s"):format(data.icon, obj.Name)
-            lbl.TextColor3         = CFG.ESPColor
+            lbl.Text               = ("%s%s %s"):format(mutIcon~="" and mutIcon.." " or "", data.icon, obj.Name)
+            lbl.TextColor3         = labelColor
             lbl.Font               = Enum.Font.GothamBold
-            lbl.TextSize           = 13
+            lbl.TextSize           = 12
             lbl.TextStrokeTransparency = 0
             lbl.Parent             = bb
 
@@ -420,15 +570,16 @@ local function buildESP()
             att.Name   = "ESPAtt"
             att.Parent = anchorPart
 
-            -- Beam: linha do player → brainrot
+            -- Beam: linha do player → brainrot (cor da mutação se tiver)
+            local beamColor = mutData and mutData.color or CFG.ESPColor
             local beam = Instance.new("Beam")
-            beam.Attachment0      = playerAtt   -- HRP do player
-            beam.Attachment1      = att          -- brainrot
-            beam.Color            = ColorSequence.new(CFG.ESPColor)
-            beam.Width0           = 0.08
-            beam.Width1           = 0.08
+            beam.Attachment0      = playerAtt
+            beam.Attachment1      = att
+            beam.Color            = ColorSequence.new(beamColor)
+            beam.Width0           = 0.06
+            beam.Width1           = 0.06
             beam.FaceCamera       = true
-            beam.Transparency     = NumberSequence.new(0.3)
+            beam.Transparency     = NumberSequence.new(0.25)
             beam.LightEmission    = 1
             beam.TextureLength    = 2
             beam.Parent           = espContainer
@@ -485,51 +636,57 @@ local function clearXRay()
     xrayHighlights = {}
 end
 
-local function mkHighlight(adornee, outlineColor, fillAlpha)
+-- X-Ray: Highlight client-side, fill cinza opaco nas bases, sem cor
+-- bases ficam opacas (fill cinza escuro) mas visíveis através das paredes
+-- chars ficam com outline branco + fill cinza
+
+local function mkHighlight(adornee, fillAlpha, outlineAlpha)
     local h = Instance.new("Highlight")
     h.Adornee             = adornee
-    h.OutlineColor        = outlineColor or Color3.fromRGB(255,255,255)
-    h.FillColor           = Color3.fromRGB(255,255,255)
-    h.FillTransparency    = fillAlpha    or 1      -- 1 = sem fill, só outline
-    h.OutlineTransparency = 0
+    h.FillColor           = Color3.fromRGB(180, 180, 180)  -- cinza neutro
+    h.OutlineColor        = Color3.fromRGB(220, 220, 220)  -- outline branco
+    h.FillTransparency    = fillAlpha    or CFG.XRayAlpha
+    h.OutlineTransparency = outlineAlpha or 0
     h.DepthMode           = Enum.HighlightDepthMode.AlwaysOnTop
-    h.Parent              = char  -- parented no CHAR local, nunca no workspace
+    h.Parent              = char
     table.insert(xrayHighlights, h)
     return h
 end
 
 local function buildXRay()
     clearXRay()
-    -- bases dos outros jogadores
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= lp then
             local plrName = plr.Name:lower()
+            -- base do player
             for _, v in ipairs(workspace:GetChildren()) do
                 local n = v.Name:lower()
-                if n:find(plrName) or
-                   (v:FindFirstChild(plr.Name) and (n:find("base") or n:find("plot"))) then
-                    mkHighlight(v,
-                        Color3.fromRGB(80, 160, 255),  -- outline azul
-                        CFG.XRayAlpha)                  -- fill semi-opaco branco
+                local isBase = n:find(plrName) or
+                    (v:FindFirstChild(plr.Name) and (n:find("base") or n:find("plot") or n:find("house")))
+                -- também checa BillboardGui com nome do player dentro
+                if not isBase then
+                    for _, c in ipairs(v:GetDescendants()) do
+                        if (c:IsA("TextLabel") or c:IsA("TextButton")) and
+                           c.Text:lower():find(plrName) then
+                            isBase = true; break
+                        end
+                    end
+                end
+                if isBase then
+                    mkHighlight(v, CFG.XRayAlpha, 0.2)
                 end
             end
-            -- char do player
+            -- char do player: fill mais opaco pra destacar
             if plr.Character then
-                mkHighlight(plr.Character,
-                    Color3.fromRGB(255, 200, 50),   -- outline laranja
-                    0.5)
+                mkHighlight(plr.Character, 0.3, 0)
             end
         end
     end
-    -- atualiza quando players entram/saem
+    -- escuta novos players
     Players.PlayerAdded:Connect(function(plr)
-        if xrayActive then
-            plr.CharacterAdded:Connect(function(c)
-                if xrayActive then
-                    mkHighlight(c, Color3.fromRGB(255,200,50), 0.5)
-                end
-            end)
-        end
+        plr.CharacterAdded:Connect(function(c)
+            if xrayActive then mkHighlight(c, 0.3, 0) end
+        end)
     end)
 end
 
