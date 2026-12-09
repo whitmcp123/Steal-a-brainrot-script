@@ -52,30 +52,30 @@ end
 local function findMyBase()
     local plrName = lp.Name:lower()
 
-    -- estratégia 1: BillboardGui com texto "SUA BASE" ou nome do player
+    -- PRIORIDADE MÁXIMA: BillboardGui cujo texto é EXATAMENTE "your base"/"sua base"
+    -- (o jogo usa esse texto fixo e genérico só na base do LOCAL PLAYER)
     for _, v in ipairs(workspace:GetDescendants()) do
         if v:IsA("BillboardGui") then
-            local txt = v.Name:lower() .. " "
             for _, c in ipairs(v:GetDescendants()) do
                 if c:IsA("TextLabel") or c:IsA("TextButton") then
-                    txt = txt .. c.Text:lower() .. " "
-                end
-            end
-            if txt:find("sua base") or txt:find("your base") or txt:find(plrName) then
-                local anchor = v.Parent
-                if anchor and anchor:IsA("Instance") then
-                    local root = anchor
-                    while root.Parent and root.Parent ~= workspace do root = root.Parent end
-                    if root and root ~= workspace then
-                        myBase = root
-                        return root
+                    local t = c.Text:lower():gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+                    if t == "your base" or t == "sua base" or
+                       t:find("^your base") or t:find("^sua base") then
+                        local root = v.Parent
+                        while root and root.Parent and root.Parent ~= workspace do
+                            root = root.Parent
+                        end
+                        if root and root ~= workspace then
+                            myBase = root
+                            return root
+                        end
                     end
                 end
             end
         end
     end
 
-    -- estratégia 2: modelo/parte com nome do player
+    -- estratégia 2: modelo/parte com nome do player (só roda se estratégia 1 falhou)
     for _, v in ipairs(workspace:GetChildren()) do
         local n = v.Name:lower()
         if n:find(plrName) or
@@ -500,6 +500,14 @@ end
 
 local function buildESP()
     clearESP()
+    -- garante que playerAtt está sempre no HRP atual do LOCAL PLAYER
+    -- (evita beam saindo de um char errado após respawn ou troca de hrp)
+    if not playerAtt or not playerAtt.Parent or playerAtt.Parent ~= hrp then
+        pcall(function() if playerAtt then playerAtt:Destroy() end end)
+        playerAtt = Instance.new("Attachment")
+        playerAtt.Name   = "ESPOrigin"
+        playerAtt.Parent = hrp
+    end
     -- varre TUDO no workspace — o folder pode ter nome diferente por update
     local function allObjects()
         local t = {}
@@ -636,59 +644,105 @@ local function clearXRay()
     xrayHighlights = {}
 end
 
--- X-Ray: Highlight client-side, fill cinza opaco nas bases, sem cor
--- bases ficam opacas (fill cinza escuro) mas visíveis através das paredes
--- chars ficam com outline branco + fill cinza
+-- X-Ray real: usa LocalTransparencyModifier, que é 100% client-side
+-- (não replica ao servidor, não é a mesma coisa que .Transparency,
+--  então não causa sanity-check/kick) — isso de fato opacifica/transparenta
+-- a renderização LOCAL sem tocar na réplica do servidor.
+-- xraySaved guarda cada BasePart tocada para poder restaurar ao desligar.
 
-local function mkHighlight(adornee, fillAlpha, outlineAlpha)
-    local h = Instance.new("Highlight")
-    h.Adornee             = adornee
-    h.FillColor           = Color3.fromRGB(180, 180, 180)  -- cinza neutro
-    h.OutlineColor        = Color3.fromRGB(220, 220, 220)  -- outline branco
-    h.FillTransparency    = fillAlpha    or CFG.XRayAlpha
-    h.OutlineTransparency = outlineAlpha or 0
-    h.DepthMode           = Enum.HighlightDepthMode.AlwaysOnTop
-    h.Parent              = char
-    table.insert(xrayHighlights, h)
-    return h
+local xraySaved = {}  -- { part = BasePart, orig = number }
+
+local function applyXRayPart(part, alpha)
+    pcall(function()
+        table.insert(xraySaved, { part = part, orig = part.LocalTransparencyModifier })
+        part.LocalTransparencyModifier = alpha
+    end)
+end
+
+local function collectBaseParts(root, list)
+    if root:IsA("BasePart") then
+        table.insert(list, root)
+    end
+    for _, c in ipairs(root:GetChildren()) do
+        collectBaseParts(c, list)
+    end
+end
+
+local function clearXRay()
+    for _, s in ipairs(xraySaved) do
+        pcall(function() s.part.LocalTransparencyModifier = s.orig end)
+    end
+    xraySaved = {}
+    for _, h in ipairs(xrayHighlights) do
+        pcall(function() h:Destroy() end)
+    end
+    xrayHighlights = {}
+end
+
+local function findPlayerBaseModel(plr)
+    local plrName = plr.Name:lower()
+    for _, v in ipairs(workspace:GetChildren()) do
+        local n = v.Name:lower()
+        if n:find(plrName) then return v end
+        -- varre billboards dentro pra achar "Nome's Base"
+        for _, c in ipairs(v:GetDescendants()) do
+            if (c:IsA("TextLabel") or c:IsA("TextButton")) and
+               c.Text:lower():find(plrName) then
+                return v
+            end
+        end
+    end
+    return nil
 end
 
 local function buildXRay()
     clearXRay()
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= lp then
-            local plrName = plr.Name:lower()
-            -- base do player
-            for _, v in ipairs(workspace:GetChildren()) do
-                local n = v.Name:lower()
-                local isBase = n:find(plrName) or
-                    (v:FindFirstChild(plr.Name) and (n:find("base") or n:find("plot") or n:find("house")))
-                -- também checa BillboardGui com nome do player dentro
-                if not isBase then
-                    for _, c in ipairs(v:GetDescendants()) do
-                        if (c:IsA("TextLabel") or c:IsA("TextButton")) and
-                           c.Text:lower():find(plrName) then
-                            isBase = true; break
-                        end
-                    end
-                end
-                if isBase then
-                    mkHighlight(v, CFG.XRayAlpha, 0.2)
+            -- base: opacidade real via LocalTransparencyModifier (0.55 = ver através)
+            local baseModel = findPlayerBaseModel(plr)
+            if baseModel then
+                local parts = {}
+                collectBaseParts(baseModel, parts)
+                for _, p in ipairs(parts) do
+                    applyXRayPart(p, CFG.XRayAlpha)
                 end
             end
-            -- char do player: fill mais opaco pra destacar
+            -- char do player: mesma técnica, um pouco menos opaco pra ainda ver a silhueta
             if plr.Character then
-                mkHighlight(plr.Character, 0.3, 0)
+                local parts = {}
+                collectBaseParts(plr.Character, parts)
+                for _, p in ipairs(parts) do
+                    applyXRayPart(p, 0.3)
+                end
             end
         end
     end
-    -- escuta novos players
+    -- escuta novos chars (respawn) enquanto x-ray ativo
     Players.PlayerAdded:Connect(function(plr)
         plr.CharacterAdded:Connect(function(c)
-            if xrayActive then mkHighlight(c, 0.3, 0) end
+            if xrayActive and plr ~= lp then
+                task.wait(0.5)
+                local parts = {}
+                collectBaseParts(c, parts)
+                for _, p in ipairs(parts) do
+                    applyXRayPart(p, 0.3)
+                end
+            end
         end)
     end)
 end
+
+-- refresh periódico: LocalTransparencyModifier pode ser resetado pelo engine
+-- quando uma parte é streamed in/out (StreamingEnabled) — reaplica a cada 1.5s
+task.spawn(function()
+    while true do
+        task.wait(1.5)
+        if xrayActive then
+            pcall(buildXRay)
+        end
+    end
+end)
 
 -- ─── MAP CENTER ──────────────────────────────────────────────────────────────
 local function getMapCenterPos()
@@ -1036,6 +1090,7 @@ lp.CharacterAdded:Connect(function(c)
 end)
 
 print("[MAHI68] Brainrot AIO v5 carregado.")
+
 
 
 
